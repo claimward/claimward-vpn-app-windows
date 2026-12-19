@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"time"
 
 	"github.com/go-mswin/svc"
@@ -66,7 +67,35 @@ type manager struct {
 	install   func(svc.Config) error
 	uninstall func(name string, timeout time.Duration) error
 	exe       func() (string, error) // the absolute path of this executable
+	status    func(name string) (svc.ServiceStatus, error)
+	sleep     func(time.Duration)
 	out       io.Writer
+}
+
+// stopHint is what a person can do about a service that does not stop.
+const stopHint = "end claimward-helper.exe in Task Manager (or restart Windows) and run uninstall again"
+
+// pollInterval is how often uninstall looks at a service that is stopping.
+const pollInterval = 300 * time.Millisecond
+
+// waitStopping waits, up to uninstallTimeout, for a service that is already
+// stopping (an earlier uninstall timed out, or somebody stopped it): asking
+// it to stop again is refused by Windows while it is STOP_PENDING, so a retry
+// would fail at once and never reach the delete.
+func (m manager) waitStopping() error {
+	if m.status == nil {
+		return nil
+	}
+	for waited := time.Duration(0); ; waited += pollInterval {
+		st, err := m.status(serviceName)
+		if err != nil || st.State != svc.StopPending {
+			return nil // uninstall reports what is wrong, or stops it itself
+		}
+		if waited >= uninstallTimeout {
+			return fmt.Errorf("the service %s is still stopping after %s: %s: %w", serviceName, uninstallTimeout, stopHint, svc.ErrTimeout)
+		}
+		m.sleep(pollInterval)
+	}
 }
 
 func (m manager) installService(config string) error {
@@ -85,9 +114,15 @@ func (m manager) installService(config string) error {
 }
 
 func (m manager) uninstallService() error {
+	if err := m.waitStopping(); err != nil {
+		return err
+	}
 	if err := m.uninstall(serviceName, uninstallTimeout); err != nil {
 		if errors.Is(err, svc.ErrNotInstalled) {
 			return fmt.Errorf("the service %s is not installed: %w", serviceName, err)
+		}
+		if errors.Is(err, svc.ErrTimeout) {
+			return fmt.Errorf("uninstall %s: the service did not stop in %s and was not removed; %s: %w", serviceName, uninstallTimeout, stopHint, err)
 		}
 		return fmt.Errorf("uninstall %s: %w", serviceName, err)
 	}
@@ -99,6 +134,16 @@ func (m manager) uninstallService() error {
 // Manager's start to its stop.
 func (d daemon) handler(config string) svc.Handler {
 	return func(ctx context.Context, ready func()) error {
+		// svc turns a panic into a clean "stopped, exit code 1", which the
+		// Service Control Manager does not treat as a crash on a service
+		// registered by v0.8.5 (it never had the non-crash recovery flag).
+		// So the panic is logged, with its stack, and the process ends
+		// without a stop report, as an unrecovered panic always did.
+		defer func() {
+			if r := recover(); r != nil {
+				d.crash(r)
+			}
+		}()
 		stop, err := d.start(config)
 		if err != nil {
 			return err
@@ -108,6 +153,20 @@ func (d daemon) handler(config string) svc.Handler {
 		stop()
 		return nil
 	}
+}
+
+// crash logs a panic and its stack to helper.log and ends the process with
+// exit code 2, the status of an unrecovered Go panic. The stack holds
+// function names, file paths and argument words (pointers and integers), not
+// the contents of strings, so it carries no token or key.
+func (d daemon) crash(r any) {
+	d.log.Error("panic in the service; ending the process so that the recovery actions apply",
+		"panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+	if d.exit != nil {
+		d.exit(2)
+		return
+	}
+	os.Exit(2)
 }
 
 // runService runs the daemon under svc.Run, which is the Service Control

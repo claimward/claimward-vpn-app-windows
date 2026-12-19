@@ -87,6 +87,29 @@ function Set-Sddl([string]$Path, [string]$Sddl) {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
+# The event-log source svc registers for the service. A service removed without
+# the helper (sc.exe delete, or an older uninstall.ps1) leaves it behind, and
+# the next install is then refused. It is removed only when the service does
+# not exist and the key holds exactly the values svc writes, and nothing else.
+function Remove-OrphanEventSource([string]$Name) {
+    if (Get-Service -Name $Name -ErrorAction SilentlyContinue) { return }
+    $path = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$Name"
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    $key = Get-Item -LiteralPath $path
+    $names = @($key.GetValueNames() | Sort-Object)
+    $ours = ($names -join ',') -eq 'CustomSource,EventMessageFile,TypesSupported' `
+        -and $key.SubKeyCount -eq 0 `
+        -and $key.GetValue('CustomSource') -eq 1 `
+        -and $key.GetValue('TypesSupported') -eq 7 `
+        -and $key.GetValue('EventMessageFile', '', 'DoNotExpandEnvironmentNames') -eq '%SystemRoot%\System32\EventCreate.exe'
+    if (-not $ours) {
+        Write-Warning "Left $path alone: its values are not the ones the helper writes"
+        return
+    }
+    Remove-Item -LiteralPath $path
+    Write-Host "Removed the event-log source $Name left by a service that no longer exists"
+}
+
 # 1. The programs.
 $files = 'claimward-app.exe', 'claimward-helper.exe', 'wintun.dll'
 foreach ($f in $files) {
@@ -136,6 +159,7 @@ Set-Sddl $HelperConfig 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)'
 # 4. The service.
 $helperExe = Join-Path $InstallDir 'claimward-helper.exe'
 if (-not $existing) {
+    Remove-OrphanEventSource $ServiceName
     & $helperExe install -config $HelperConfig
     if ($LASTEXITCODE -ne 0) { throw "claimward-helper install failed ($LASTEXITCODE)" }
 }

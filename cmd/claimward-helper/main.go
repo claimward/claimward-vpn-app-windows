@@ -82,6 +82,7 @@ type daemon struct {
 	load   func(path string) (*helper.Config, error)
 	listen func(socket, group string) (net.Listener, error)
 	log    *slog.Logger
+	exit   func(code int) // ends the process; os.Exit when nil (tests replace it)
 }
 
 // start loads the configuration, listens and serves; stop takes the tunnel

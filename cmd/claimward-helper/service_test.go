@@ -54,6 +54,9 @@ func TestServiceConfigKeepsTheRegistration(t *testing.T) {
 			t.Errorf("svc refuses the %s: %v", name, err)
 		}
 	}
+	if c.DisplayName != displayName || c.Description != description || displayName == "" || description == "" {
+		t.Errorf("display name %q or description %q changed", c.DisplayName, c.Description)
+	}
 	if !strings.Contains(c.SDDL, ";;;IU)") {
 		t.Errorf("the DACL no longer lets interactive users query the service: %s", c.SDDL)
 	}
@@ -115,6 +118,110 @@ func TestUninstallService(t *testing.T) {
 	m.uninstall = func(string, time.Duration) error { return svc.ErrTimeout }
 	if err := m.uninstallService(); !errors.Is(err, svc.ErrTimeout) || !strings.HasPrefix(err.Error(), "uninstall ClaimwardHelper: ") {
 		t.Errorf("timeout: %v", err)
+	}
+}
+
+// A service that is still stopping (an earlier uninstall timed out) is waited
+// for before uninstall asks again, and never reported removed while it is not.
+func TestUninstallWaitsForAStoppingService(t *testing.T) {
+	states := []svc.State{svc.StopPending, svc.StopPending, svc.Stopped}
+	polls, slept, uninstalled := 0, 0, 0
+	m := manager{
+		status: func(string) (svc.ServiceStatus, error) {
+			s := states[min(polls, len(states)-1)]
+			polls++
+			return svc.ServiceStatus{State: s}, nil
+		},
+		sleep: func(d time.Duration) {
+			slept++
+			if d != pollInterval {
+				t.Errorf("slept %v", d)
+			}
+		},
+		uninstall: func(string, time.Duration) error { uninstalled++; return nil },
+		out:       io.Discard,
+	}
+	if err := m.uninstallService(); err != nil {
+		t.Fatal(err)
+	}
+	if polls != 3 || slept != 2 || uninstalled != 1 {
+		t.Errorf("polls %d, sleeps %d, uninstalls %d", polls, slept, uninstalled)
+	}
+
+	// A service that stays STOP_PENDING is an error that names the way out.
+	slept, uninstalled = 0, 0
+	m.status = func(string) (svc.ServiceStatus, error) { return svc.ServiceStatus{State: svc.StopPending}, nil }
+	err := m.uninstallService()
+	if !errors.Is(err, svc.ErrTimeout) || !strings.Contains(err.Error(), "Task Manager") || uninstalled != 0 {
+		t.Errorf("stuck service: %v (uninstalls %d)", err, uninstalled)
+	}
+	if want := int((uninstallTimeout + pollInterval - 1) / pollInterval); slept != want {
+		t.Errorf("slept %d times, want %d", slept, want)
+	}
+
+	// A running service, or a status that cannot be read, goes straight to uninstall.
+	for _, st := range []func(string) (svc.ServiceStatus, error){
+		func(string) (svc.ServiceStatus, error) { return svc.ServiceStatus{State: svc.Running}, nil },
+		func(string) (svc.ServiceStatus, error) { return svc.ServiceStatus{}, errors.New("denied") },
+	} {
+		slept, uninstalled = 0, 0
+		m.status = st
+		if err := m.uninstallService(); err != nil || slept != 0 || uninstalled != 1 {
+			t.Errorf("err %v, sleeps %d, uninstalls %d", err, slept, uninstalled)
+		}
+	}
+}
+
+// A stop timeout inside uninstall says the service is still there.
+func TestUninstallTimeoutNamesTheWayOut(t *testing.T) {
+	m := manager{uninstall: func(string, time.Duration) error { return svc.ErrTimeout }, out: io.Discard}
+	err := m.uninstallService()
+	if !errors.Is(err, svc.ErrTimeout) || !strings.Contains(err.Error(), "was not removed") || !strings.Contains(err.Error(), "Task Manager") {
+		t.Errorf("timeout: %v", err)
+	}
+}
+
+// A panic anywhere in the handler, the start included, is logged with its
+// stack and ends the process with exit code 2 instead of a clean stop.
+func TestHandlerPanicEndsTheProcess(t *testing.T) {
+	for name, d := range map[string]daemon{
+		"in start": {load: func(string) (*helper.Config, error) { panic("boom in load") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			code := -1
+			d.log = slog.New(slog.NewTextHandler(&buf, nil))
+			d.exit = func(c int) { code = c }
+			err := d.handler("x")(context.Background(), func() { t.Error("ready after a panic") })
+			if err != nil {
+				t.Errorf("returned %v", err)
+			}
+			if code != 2 {
+				t.Errorf("exit code %d, want 2", code)
+			}
+			if out := buf.String(); !strings.Contains(out, "boom in load") || !strings.Contains(out, "stack=") || !strings.Contains(out, "service_test.go") {
+				t.Errorf("log lacks the panic or its stack: %q", out)
+			}
+		})
+	}
+}
+
+// A panic after the daemon is running (here in ready) is handled the same way,
+// and the daemon is not left listening.
+func TestHandlerPanicAfterStart(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "h.sock")
+	var buf bytes.Buffer
+	d := testDaemon(t, sock, slog.New(slog.NewTextHandler(&buf, nil)))
+	code := -1
+	d.exit = func(c int) { code = c }
+	_ = d.handler("x")(context.Background(), func() { panic("boom in ready") })
+	if code != 2 || !strings.Contains(buf.String(), "boom in ready") {
+		t.Errorf("exit %d, log %q", code, buf.String())
 	}
 }
 

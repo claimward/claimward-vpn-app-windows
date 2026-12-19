@@ -155,7 +155,7 @@ func TestUninstallWaitsForAStoppingService(t *testing.T) {
 	if !errors.Is(err, svc.ErrTimeout) || !strings.Contains(err.Error(), "Task Manager") || uninstalled != 0 {
 		t.Errorf("stuck service: %v (uninstalls %d)", err, uninstalled)
 	}
-	if want := int((uninstallTimeout + pollInterval - 1) / pollInterval); slept != want {
+	if want := int(uninstallTimeout / pollInterval); slept != want {
 		t.Errorf("slept %d times, want %d", slept, want)
 	}
 
@@ -169,6 +169,25 @@ func TestUninstallWaitsForAStoppingService(t *testing.T) {
 		if err := m.uninstallService(); err != nil || slept != 0 || uninstalled != 1 {
 			t.Errorf("err %v, sleeps %d, uninstalls %d", err, slept, uninstalled)
 		}
+	}
+}
+
+// Without a status function there is nothing to wait for: uninstall goes
+// straight ahead, and nothing panics.
+func TestUninstallWithoutStatusDoesNotWait(t *testing.T) {
+	uninstalled := 0
+	m := manager{uninstall: func(string, time.Duration) error { uninstalled++; return nil }, out: io.Discard}
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("waitStopping used a missing status function: %v", r)
+			}
+		}()
+		err = m.uninstallService()
+	}()
+	if err != nil || uninstalled != 1 {
+		t.Errorf("err %v, uninstalls %d", err, uninstalled)
 	}
 }
 

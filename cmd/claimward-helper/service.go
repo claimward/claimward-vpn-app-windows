@@ -86,16 +86,14 @@ func (m manager) waitStopping() error {
 	if m.status == nil {
 		return nil
 	}
-	for waited := time.Duration(0); ; waited += pollInterval {
+	for range int(uninstallTimeout / pollInterval) {
 		st, err := m.status(serviceName)
 		if err != nil || st.State != svc.StopPending {
 			return nil // uninstall reports what is wrong, or stops it itself
 		}
-		if waited >= uninstallTimeout {
-			return svc.ErrTimeout
-		}
 		m.sleep(pollInterval)
 	}
+	return svc.ErrTimeout
 }
 
 func (m manager) installService(config string) error {

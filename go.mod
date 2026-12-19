@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/claimward/claimward-vpn-client v0.7.0
-	github.com/go-mswin/svc v0.1.0
+	github.com/go-mswin/svc v0.1.1
 	github.com/go-widgets/application v0.15.0
 	github.com/go-widgets/mvvm v0.15.0
 	github.com/go-widgets/mvvmtk v0.16.0

@@ -171,3 +171,15 @@ jobs:
           & "$env:ProgramFiles\Claimward\uninstall.ps1" -RemoveData
           if (Get-Service ClaimwardHelper -ErrorAction SilentlyContinue) { throw 'the service survived uninstall' }
           if (Test-Path "$env:ProgramFiles\Claimward") { throw 'the program folder survived uninstall' }
+          $src = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\ClaimwardHelper'
+          if (Test-Path $src) { throw 'the event-log source survived uninstall' }
+
+          # Uninstall, then install again: svc refuses an event source that
+          # already exists, so a source left behind would fail here.
+          & "$pkg\install.ps1" -Server https://vpn.example.org -Provider github -GitHubClientId Iv1.ci
+          Start-Sleep -Seconds 3
+          if ((Get-Service ClaimwardHelper).Status -ne 'Running') { Get-Content C:\ProgramData\Claimward\helper.log -ErrorAction SilentlyContinue; throw 'ClaimwardHelper is not Running after a reinstall' }
+          if (-not (Test-Path $src)) { throw 'the reinstall did not register the event-log source' }
+          & "$env:ProgramFiles\Claimward\uninstall.ps1" -RemoveData
+          if (Get-Service ClaimwardHelper -ErrorAction SilentlyContinue) { throw 'the service survived the second uninstall' }
+          if (Test-Path $src) { throw 'the event-log source survived the second uninstall' }

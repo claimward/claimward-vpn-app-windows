@@ -1,16 +1,17 @@
 module github.com/claimward/claimward-vpn-app-windows
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/claimward/claimward-vpn-client v0.7.0
+	github.com/go-mswin/svc v0.1.0
 	github.com/go-widgets/application v0.15.0
 	github.com/go-widgets/mvvm v0.15.0
 	github.com/go-widgets/mvvmtk v0.16.0
 	github.com/go-widgets/painter v0.20.2
 	github.com/go-widgets/toolkit v0.400.0
 	github.com/go-widgets/tray v0.17.1
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 )
 
 require (

@@ -76,7 +76,7 @@ rectangles that changed (`DamageRects`) to the host.
 | Path | What |
 |------|------|
 | `cmd/claimward-app` | the app: window + tray (`application.Run`), Windows window lookup and the browser opener |
-| `cmd/claimward-helper` | the helper service: `install`, `uninstall`, `run`, `version` (golang.org/x/sys/windows/svc) |
+| `cmd/claimward-helper` | the helper service: `install`, `uninstall`, `run`, `version` (github.com/go-mswin/svc) |
 | `internal/ui` | ViewModel, View, tray binding, window handler — 100% covered by tests that run on any OS |
 | `internal/brand` | the tray icon (from [claimward/brand](https://github.com/claimward/brand)) |
 | `scripts/install.ps1`, `scripts/uninstall.ps1` | install / remove on a machine |
@@ -173,6 +173,14 @@ DPAPI under `%AppData%\claimward` (see the security notes).
 optional. The service logs to `C:\ProgramData\Claimward\helper.log`. From an
 elevated console, `claimward-helper run` runs it in the foreground, logging
 to the console.
+
+`install` registers the service through `github.com/go-mswin/svc`: automatic
+start, LocalSystem, restarted after 5 s and then 30 s when it fails (count
+reset after 24 h). It also registers an event-log source named
+`ClaimwardHelper`, which `uninstall` removes; `uninstall` waits up to 20 s for
+the service to stop and fails, leaving the service in place, if it does not.
+`install` refuses a `-config` path containing `%`. A service installed by an
+earlier release keeps its registration when the installer upgrades it.
 
 ## Security notes
 

@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: true
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
@@ -64,7 +64,7 @@ jobs:
     uses: go-widgets/mvvmlint/.github/workflows/mvvmlint.yml@main
     with:
       # The reusable workflow still defaults to 1.27.1, below this module's go directive.
-      go-version: '1.27.4'
+      go-version: '1.27.5'
 
   bricolint:
     name: Hand-drawn-UI gate
@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: true
       - run: go install github.com/go-widgets/bricolint/cmd/bricolint@v0.1.0
       - run: go vet -vettool="$(go env GOPATH)/bin/bricolint" ./...
@@ -87,7 +87,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: true
       - run: go vet ./...
       - run: go test -count=1 ./...
@@ -125,6 +125,17 @@ jobs:
           if ($cim.StartName -ne 'LocalSystem') { throw "runs as $($cim.StartName)" }
           if ($cim.PathName -notlike "*Program Files\Claimward\claimward-helper.exe*") { throw "runs $($cim.PathName)" }
           Get-Content C:\ProgramData\Claimward\helper.log
+
+          # The service as svc registered it: automatic start, the recovery
+          # policy (restart after 5 s, then 30 s, reset after 24 h), and the
+          # DACL Windows gives a new service, which lets users query it.
+          if ($cim.StartMode -ne 'Auto') { throw "start mode $($cim.StartMode)" }
+          $fail = (sc.exe qfailure ClaimwardHelper) -join "`n"
+          Write-Host $fail
+          if ($fail -notmatch 'RESET_PERIOD[^:]*:\s*86400' -or $fail -notmatch 'RESTART -- Delay = 5000' -or $fail -notmatch 'RESTART -- Delay = 30000') { throw "recovery policy: $fail" }
+          $sd = (sc.exe sdshow ClaimwardHelper) -join ''
+          Write-Host "service DACL: $sd"
+          if ($sd -notmatch [regex]::Escape('(A;;CCLCSWLOCRRC;;;IU)')) { throw "service DACL: $sd" }
 
           # The directory, as the helper left it: SYSTEM's, protected, the
           # group allowed to list and traverse only.

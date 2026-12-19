@@ -303,3 +303,7 @@ jobs:
           Remove-Item $src
           if (Test-Path "$env:ProgramFiles\Claimward") { Remove-Item -Recurse -Force "$env:ProgramFiles\Claimward" }
           if (Test-Path 'C:\ProgramData\Claimward') { Remove-Item -Recurse -Force 'C:\ProgramData\Claimward' }
+          # Every check above throws on failure; the exit code of the last
+          # native command (the refused install of scenario 3, 1 by design)
+          # must not become the step's.
+          $global:LASTEXITCODE = 0

@@ -92,7 +92,7 @@ func (m manager) waitStopping() error {
 			return nil // uninstall reports what is wrong, or stops it itself
 		}
 		if waited >= uninstallTimeout {
-			return fmt.Errorf("the service %s is still stopping after %s: %s: %w", serviceName, uninstallTimeout, stopHint, svc.ErrTimeout)
+			return svc.ErrTimeout
 		}
 		m.sleep(pollInterval)
 	}
@@ -114,10 +114,11 @@ func (m manager) installService(config string) error {
 }
 
 func (m manager) uninstallService() error {
-	if err := m.waitStopping(); err != nil {
-		return err
+	err := m.waitStopping()
+	if err == nil {
+		err = m.uninstall(serviceName, uninstallTimeout)
 	}
-	if err := m.uninstall(serviceName, uninstallTimeout); err != nil {
+	if err != nil {
 		if errors.Is(err, svc.ErrNotInstalled) {
 			return fmt.Errorf("the service %s is not installed: %w", serviceName, err)
 		}

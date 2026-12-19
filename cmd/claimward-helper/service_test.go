@@ -97,11 +97,13 @@ func TestInstallService(t *testing.T) {
 	}
 }
 
+func running(string) (svc.ServiceStatus, error) { return svc.ServiceStatus{State: svc.Running}, nil }
+
 func TestUninstallService(t *testing.T) {
 	var name string
 	var timeout time.Duration
 	var out bytes.Buffer
-	m := manager{uninstall: func(n string, d time.Duration) error { name, timeout = n, d; return nil }, out: &out}
+	m := manager{uninstall: func(n string, d time.Duration) error { name, timeout = n, d; return nil }, status: running, out: &out}
 	if err := m.uninstallService(); err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +195,7 @@ func TestUninstallWithoutStatusDoesNotWait(t *testing.T) {
 
 // A stop timeout inside uninstall says the service is still there.
 func TestUninstallTimeoutNamesTheWayOut(t *testing.T) {
-	m := manager{uninstall: func(string, time.Duration) error { return svc.ErrTimeout }, out: io.Discard}
+	m := manager{uninstall: func(string, time.Duration) error { return svc.ErrTimeout }, status: running, out: io.Discard}
 	err := m.uninstallService()
 	if !errors.Is(err, svc.ErrTimeout) || !strings.Contains(err.Error(), "was not removed") || !strings.Contains(err.Error(), "Task Manager") {
 		t.Errorf("timeout: %v", err)

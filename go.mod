@@ -1,16 +1,17 @@
 module github.com/claimward/claimward-vpn-app-windows
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/claimward/claimward-vpn-client v0.7.0
+	github.com/go-mswin/svc v0.1.1
 	github.com/go-widgets/application v0.15.0
 	github.com/go-widgets/mvvm v0.15.0
 	github.com/go-widgets/mvvmtk v0.16.0
 	github.com/go-widgets/painter v0.20.2
 	github.com/go-widgets/toolkit v0.400.0
 	github.com/go-widgets/tray v0.17.1
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
@@ -43,10 +44,10 @@ require (
 	github.com/go-widgets/webcanvas v0.14.1 // indirect
 	github.com/go-widgets/window v0.109.0 // indirect
 	github.com/godbus/dbus/v5 v5.2.4 // indirect
-	golang.org/x/crypto v0.58.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee // indirect
 	golang.zx2c4.com/wireguard/wgctrl v0.0.0-20241231184526-a9ab2273dd10 // indirect

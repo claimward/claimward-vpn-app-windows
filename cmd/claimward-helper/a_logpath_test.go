@@ -41,15 +41,18 @@ func TestLogPathTrustedAnswersForAnAbsentPath(t *testing.T) {
 	saved := ownerCheck
 	defer func() { ownerCheck = saved }()
 	ownerCheck = func(string) (bool, error) { return true, nil }
-	var trusted bool
+	var trusted, crashed bool
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				t.Errorf("an absent path made the check crash: %v", r)
+				crashed = true
 			}
 		}()
 		trusted = logPathTrusted(filepath.Join(t.TempDir(), "absent.log"))
 	}()
+	if crashed {
+		t.Error("the check for an absent path did not return an answer")
+	}
 	if !trusted {
 		t.Error("an absent path was refused")
 	}

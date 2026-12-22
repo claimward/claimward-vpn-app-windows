@@ -245,6 +245,23 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "$what`: the helper does not answer on its socket" }
           }
           function Get-ServicePid { (Get-CimInstance Win32_Service -Filter "Name='$name'").ProcessId }
+          # Run the installer over the running service with extra test-seam
+          # arguments, which it must fail on with an error matching $pattern.
+          # $restarted says whether it got as far as stopping the helper: then
+          # the process id must have CHANGED (the helper was stopped and started
+          # again by the installer's finally), else it must be the same one.
+          function Assert-InstallFails([hashtable]$extra, [string]$pattern, [bool]$restarted, [string]$what) {
+            $before = Get-ServicePid
+            $msg = $null
+            try { & "$pkg\install.ps1" @inst @extra } catch { $msg = "$_" }
+            if (-not $msg) { throw "$what`: install.ps1 succeeded" }
+            Write-Host "$what`: expected failure: $msg"
+            if ($msg -notmatch $pattern) { throw "$what`: the failure is not the expected one ($pattern): $msg" }
+            Assert-Running $what
+            $after = Get-ServicePid
+            if ($restarted -and $after -eq $before) { throw "$what`: the helper was not stopped and started again (pid $before)" }
+            if (-not $restarted -and $after -ne $before) { throw "$what`: the helper was restarted although the installer refused before stopping it" }
+          }
           # Kill the helper the way a crash does: the SCM must start it again
           # (5 s for the first restart). A requested stop must NOT restart it:
           # that is the control showing the check can tell the two apart.
@@ -304,10 +321,15 @@ jobs:
           # A re-run of the installer over the running service stops it; when
           # sc.exe cannot even be launched, the installer must fail visibly
           # AND leave the helper running.
-          $failed = $false
-          try { & "$pkg\install.ps1" @inst -ScExe "$env:TEMP\no-such-dir\sc.exe" } catch { $failed = $true; Write-Host "expected failure: $_" }
-          if (-not $failed) { throw 'install.ps1 succeeded although sc.exe could not be launched' }
-          Assert-Running 'a re-install whose sc.exe cannot be launched'
+          Assert-InstallFails @{ ScExe = "$env:TEMP\no-such-dir\sc.exe" } 'no-such-dir' $true 'a re-install whose sc.exe cannot be launched'
+          # A failure anywhere between the stop and the end (the seam fails
+          # right after the stop) must leave the helper running too.
+          Assert-InstallFails @{ TestFailAfterStop = $true } 'forced failure after the stop' $true 'a re-install failing after the stop'
+          # -ScExe is refused before anything is stopped unless it is a fully
+          # qualified path to sc.exe: no PATH or working-directory lookup.
+          Assert-InstallFails @{ ScExe = 'sc.exe' } 'fully qualified' $false 'a bare -ScExe'
+          Assert-InstallFails @{ ScExe = '.\sc.exe' } 'fully qualified' $false 'a relative -ScExe'
+          Assert-InstallFails @{ ScExe = 'C:\Windows\System32\cmd.exe' } 'fully qualified' $false 'an -ScExe that is not sc.exe'
           & "$env:ProgramFiles\Claimward\uninstall.ps1" -RemoveData
           if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'the service survived uninstall' }
 

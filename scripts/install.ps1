@@ -42,12 +42,25 @@ param(
     [string]$GitHubClientId = '',
     [string]$OidcIssuer = '',
     [string]$OidcClientId = '',
-    # Test seam: the sc.exe to run instead of the one in the system directory.
-    [string]$ScExe = ''
+    # FOR TESTS ONLY. The sc.exe to run instead of the one in the system
+    # directory: a fully qualified path to a file named sc.exe, or it is refused.
+    [Parameter(DontShow)]
+    [string]$ScExe = '',
+    # FOR TESTS ONLY. Fails the installation right after the helper is stopped.
+    [Parameter(DontShow)]
+    [switch]$TestFailAfterStop
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
+
+# Judged before anything is changed: a bare or relative name would bring back
+# a PATH or working-directory lookup in this elevated session. (A drive-letter
+# or UNC prefix is tested rather than IsPathFullyQualified, which Windows
+# PowerShell 5.1 does not have.)
+if ($ScExe -and ($ScExe -notmatch '^([A-Za-z]:[\\/]|\\\\[^\\/])' -or [System.IO.Path]::GetFileName($ScExe) -ine 'sc.exe')) {
+    throw "-ScExe must be a fully qualified path to sc.exe: $ScExe"
+}
 
 $ServiceName = 'ClaimwardHelper'
 $GroupName = 'Claimward Users'
@@ -95,10 +108,14 @@ foreach ($f in $files) {
     if (-not (Test-Path -LiteralPath (Join-Path $Source $f))) { throw "$f is missing from $Source" }
 }
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+$stoppedByUs = $false
+try {
 if ($existing -and $existing.Status -ne 'Stopped') {
     Write-Host "Stopping $ServiceName to replace it"
     Stop-Service -Name $ServiceName -Force
+    $stoppedByUs = $true
 }
+if ($TestFailAfterStop) { throw 'test seam: forced failure after the stop' }
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 foreach ($f in $files + 'LICENSE', 'wintun-LICENSE.txt', 'README.md', 'uninstall.ps1') {
     $p = Join-Path $Source $f
@@ -151,17 +168,19 @@ if (-not $existing) {
     # sc.exe is taken from the system directory, not from PATH, in this
     # elevated session (-ScExe is a test seam).
     $sc = if ($ScExe) { $ScExe } else { Join-Path ([Environment]::SystemDirectory) 'sc.exe' }
-    # Whatever happens to that call (a non-zero exit, or sc.exe that cannot be
-    # launched at all), the helper stopped above is started again, and then
-    # the script fails visibly.
-    try {
-        & $sc failureflag $ServiceName 1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "sc.exe failureflag $ServiceName failed ($LASTEXITCODE); the service is started without the restart flag" }
-    } finally {
-        Start-Service -Name $ServiceName
+    & $sc failureflag $ServiceName 1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe failureflag $ServiceName failed ($LASTEXITCODE); the service is started without the restart flag" }
+}
+Start-Service -Name $ServiceName
+} finally {
+    # Whatever failed after the stop above (the copy, the ACLs, the
+    # configuration, sc.exe that cannot be launched), the helper that was
+    # running is started again. A failure of that start is only a warning, so
+    # that the original error is the one rethrown.
+    if ($stoppedByUs) {
+        try { Start-Service -Name $ServiceName } catch { Write-Warning "could not restart $ServiceName`: $_" }
     }
 }
-if (-not $existing) { Start-Service -Name $ServiceName }
 Write-Host "$ServiceName is $((Get-Service -Name $ServiceName).Status)"
 
 # 5. The Start Menu shortcut.

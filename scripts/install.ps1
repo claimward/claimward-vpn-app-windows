@@ -133,6 +133,13 @@ function Remove-TrustedTree([string]$Path) {
     Remove-Tree $Path
 }
 
+# A directory is renamed, never copied: Move-Item falls back to copy-then-delete
+# when the rename is refused (a file held open inside), which leaves a second
+# copy behind and a half-deleted original. Directory.Move fails cleanly instead.
+function Move-Dir([string]$From, [string]$To) {
+    [System.IO.Directory]::Move($From, $To)
+}
+
 function Set-Sddl([string]$Path, [string]$Sddl) {
     $acl = Get-Acl -LiteralPath $Path
     $acl.SetSecurityDescriptorSddlForm($Sddl)
@@ -155,7 +162,7 @@ $Backup = "$InstallDir.old"
 # put back is the installed one; anything else is discarded.
 if ((Test-Path -LiteralPath $Backup) -and -not (Test-Path -LiteralPath $InstallDir)) {
     Assert-TrustedOwner $Backup
-    Move-Item -LiteralPath $Backup -Destination $InstallDir
+    Move-Dir $Backup $InstallDir
 }
 foreach ($d in $Staging, $Backup) { Remove-TrustedTree $d }
 $stoppedByUs = $false
@@ -182,11 +189,11 @@ if ($current -and $current.Status -ne 'Stopped') {
     if ($TestFailAfterStop) { throw 'test seam: forced failure after the stop' }
 }
 if (Test-Path -LiteralPath $InstallDir) {
-    Move-Item -LiteralPath $InstallDir -Destination $Backup
+    Move-Dir $InstallDir $Backup
     $setAside = $true
 }
 if ($TestFailMidSwap) { throw 'test seam: forced failure in the middle of the swap' }
-Move-Item -LiteralPath $Staging -Destination $InstallDir
+Move-Dir $Staging $InstallDir
 $swapped = $true
 if (Test-Path -LiteralPath $Backup) {
     try { Remove-TrustedTree $Backup } catch { Write-Warning "could not remove $Backup`: $_" }
@@ -258,7 +265,7 @@ Start-Service -Name $ServiceName
     if ($setAside -and -not $swapped) {
         try {
             Remove-TrustedTree $InstallDir
-            Move-Item -LiteralPath $Backup -Destination $InstallDir
+            Move-Dir $Backup $InstallDir
         } catch { Write-Warning "could not put the previous files back from $Backup`: $_" }
     }
     if (Get-Item -LiteralPath $Staging -Force -ErrorAction SilentlyContinue) {

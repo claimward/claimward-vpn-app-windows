@@ -40,7 +40,7 @@ func TestServiceConfigKeepsTheRegistration(t *testing.T) {
 		{Type: svc.ActionRestart, Delay: 30 * time.Second},
 		{Type: svc.ActionNone},
 	}
-	if !reflect.DeepEqual(c.Recovery.Actions, want) || c.Recovery.ResetPeriod != 24*time.Hour || c.Recovery.Disabled || !c.Recovery.CrashOnly {
+	if !reflect.DeepEqual(c.Recovery.Actions, want) || c.Recovery.ResetPeriod != 24*time.Hour || c.Recovery.Disabled || c.Recovery.CrashOnly {
 		t.Errorf("recovery %+v", c.Recovery)
 	}
 	// Not enabled until the privileges wintun and WireGuard need are measured.

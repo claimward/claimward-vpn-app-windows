@@ -154,7 +154,7 @@ jobs:
           if ($fail -notmatch 'RESET_PERIOD[^:]*:\s*86400\b' -or $fail -notmatch 'RESTART -- Delay = 5000 milliseconds\.\s+RESTART -- Delay = 30000 milliseconds\.') { throw "recovery policy (5 s then 30 s, in that order): $fail" }
           $flag = (sc.exe qfailureflag ClaimwardHelper) -join "`n"
           Write-Host $flag
-          if ($flag -notmatch 'NONCRASH_FAILURES\s*:\s*FALSE') { throw "the recovery actions apply to a stop with a non-zero exit code, not only to a crash: $flag" }
+          if ($flag -notmatch 'NONCRASH_FAILURES\s*:\s*TRUE') { throw "the recovery actions do not apply to a stop with a non-zero exit code (a handler error), only to a crash: $flag" }
           # The DACL must be exactly the one the helper pins (serviceSDDL in
           # service.go), not merely contain the interactive-users entry. The
           # pinned DACL equals what Windows gives a new service, so this cannot
@@ -277,10 +277,19 @@ jobs:
           # and recovers from a kill, and this build's uninstall removes it.
           & "$oldpkg\install.ps1" @inst
           Assert-Running 'v0.8.5'
-          Write-Host "v0.8.5 registration:"; sc.exe qfailure $name; sc.exe qfailureflag $name; sc.exe sdshow $name
+          Write-Host "v0.8.5 registration:"; sc.exe qfailure $name; sc.exe sdshow $name
+          # The premise of the upgrade step below: v0.8.5 never set the flag
+          # that applies the restart actions to a handler error. If this ever
+          # reads TRUE, the check after the upgrade proves nothing.
+          $oldflag = (sc.exe qfailureflag $name) -join "`n"
+          Write-Host $oldflag
+          if ($oldflag -notmatch 'NONCRASH_FAILURES\s*:\s*FALSE') { throw "v0.8.5 already applies the recovery actions to a handler error: $oldflag" }
           if (Test-Path $src) { Write-Host 'v0.8.5 registered an event-log source' } else { Write-Host 'v0.8.5 registered no event-log source' }
           & "$pkg\install.ps1" -Server https://vpn.example.org -Provider github -GitHubClientId Iv1.ci
           Assert-Running 'upgrade'
+          $newflag = (sc.exe qfailureflag $name) -join "`n"
+          Write-Host $newflag
+          if ($newflag -notmatch 'NONCRASH_FAILURES\s*:\s*TRUE') { throw "the upgrade did not make a handler error restart the service: $newflag" }
           $ver = (& "$env:ProgramFiles\Claimward\claimward-helper.exe" version) -join ' '
           Write-Host "after the upgrade: $ver"
           if ($ver -notmatch '\bci\b') { throw "the upgrade did not replace the helper: $ver" }

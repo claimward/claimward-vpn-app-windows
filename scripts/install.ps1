@@ -141,6 +141,13 @@ if (-not $existing) {
     # (and left alone) when it differs.
     & $helperExe install -config $HelperConfig
     if ($LASTEXITCODE -ne 0) { throw "claimward-helper install failed ($LASTEXITCODE)" }
+} else {
+    # An existing service keeps its registration, except that releases up to
+    # v0.8.5 never set the flag that applies the restart actions to a stop with
+    # a non-zero exit code (a handler error, such as a configuration that does
+    # not load). Set it, so that an upgraded service restarts like a new one.
+    & sc.exe failureflag $ServiceName 1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe failureflag $ServiceName failed ($LASTEXITCODE)" }
 }
 Start-Service -Name $ServiceName
 Write-Host "$ServiceName is $((Get-Service -Name $ServiceName).Status)"

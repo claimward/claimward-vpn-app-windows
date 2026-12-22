@@ -57,12 +57,11 @@ func serviceConfig(exe, config string) svc.Config {
 				{Type: svc.ActionNone},
 			},
 			ResetPeriod: 24 * time.Hour,
-			// Only a process that dies is restarted, as with v0.8.5
-			// (which never set the non-crash failure flag): a handler
-			// error, such as a configuration that cannot be loaded,
-			// stops the service and leaves it stopped. A panic is
-			// turned into a process death by crash.
-			CrashOnly: true,
+			// CrashOnly stays false: a stop with a non-zero exit code, as a
+			// handler error (a configuration that cannot be loaded) gives,
+			// is a failure the actions apply to, not only a process that
+			// dies. v0.8.5 registered the service without that flag;
+			// install.ps1 sets it when it upgrades such a service.
 		},
 		SDDL: serviceSDDL,
 	}
@@ -118,12 +117,11 @@ const defaultCrashStopWait = 10 * time.Second
 // Manager's start to its stop.
 func (d daemon) handler(config string) svc.Handler {
 	return func(ctx context.Context, ready func()) (err error) {
-		// svc turns a panic into "stopped, exit code 1", and the service is
-		// registered (CrashOnly) so that such a stop is never restarted. A
-		// panic with no stop requested is therefore a crash of ours: it is
-		// logged, the tunnel is taken down, and the process ends with exit
-		// code 2 without a stop report, which the Service Control Manager
-		// restarts. A panic while stopping on request is only logged: the
+		// svc turns a panic into "stopped, exit code 1". A panic with no stop
+		// requested is a crash of ours: it is logged, the tunnel is taken
+		// down, and the process ends with exit code 2 without a stop report,
+		// which the Service Control Manager restarts whatever the recovery
+		// flag. A panic while stopping on request is only logged: the
 		// operator asked for the service to be down, and the SCM is told so.
 		var stop func()
 		stopping := false

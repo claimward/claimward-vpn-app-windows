@@ -176,9 +176,12 @@ to the console.
 
 `install` registers the service through `github.com/go-mswin/svc`: automatic
 start, LocalSystem, restarted after 5 s and then 30 s when it fails (count
-reset after 24 h). Only a crash restarts it (the process ending without a stop
-report, as a Go panic does); a handler error, such as a configuration that
-fails to load, does not. It also registers an event-log source named
+reset after 24 h). Both a crash (the process ending without a stop report, as
+a Go panic does) and a handler error (a stop with a non-zero exit code, such as
+a configuration that fails to load) restart it; a stop you request does not.
+Releases up to v0.8.5 registered the service without the flag that makes a
+handler error restart it, so `install.ps1` sets it (`sc.exe failureflag`) when
+it upgrades an existing service. It also registers an event-log source named
 `ClaimwardHelper`, which `uninstall` removes. `uninstall` waits up to 20 s for
 the service to stop and fails, leaving the service in place, if it does not.
 The helper logs a panic's type and stack (never its value) to `helper.log`,
@@ -191,7 +194,8 @@ service that no longer exists when its values are exactly the ones the helper
 writes, and refuses a different one, leaving it untouched. `uninstall.ps1`
 removes such a leftover source.
 `install` refuses a `-config` path containing `%`. A service installed by an
-earlier release keeps its registration when the installer upgrades it.
+earlier release keeps its registration when the installer upgrades it, apart
+from that restart flag.
 
 ## Security notes
 

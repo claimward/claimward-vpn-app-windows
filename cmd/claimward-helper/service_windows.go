@@ -7,11 +7,9 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/claimward/claimward-vpn-client/pkg/helper"
 	"github.com/go-mswin/svc"
-	xsvc "golang.org/x/sys/windows/svc"
 )
 
 func absExecutable() (string, error) {
@@ -23,14 +21,14 @@ func absExecutable() (string, error) {
 }
 
 func runCommand(c command) error {
-	m := manager{install: svc.Install, uninstall: svc.Uninstall, exe: absExecutable, status: svc.Status, sleep: time.Sleep, out: os.Stdout}
+	m := manager{install: svc.Install, uninstall: svc.Uninstall, exe: absExecutable, out: os.Stdout}
 	switch c.name {
 	case "install":
 		return m.installService(c.config)
 	case "uninstall":
 		return m.uninstallService()
 	}
-	inService, err := xsvc.IsWindowsService()
+	inService, err := svc.IsService()
 	if err != nil {
 		return err
 	}

@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"time"
 
 	"github.com/claimward/claimward-vpn-client/pkg/helper"
 )
@@ -83,6 +84,8 @@ type daemon struct {
 	listen func(socket, group string) (net.Listener, error)
 	log    *slog.Logger
 	exit   func(code int) // ends the process; os.Exit when nil (tests replace it)
+
+	stopWait time.Duration // bound on the tunnel coming down in a crash; 10 s when zero
 }
 
 // start loads the configuration, listens and serves; stop takes the tunnel
@@ -100,6 +103,12 @@ func (d daemon) start(configPath string) (stop func(), err error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// A panic here is not the handler's: nothing else would see it.
+		defer func() {
+			if r := recover(); r != nil {
+				d.crash(r, func() { srv.Shutdown(); ln.Close() })
+			}
+		}()
 		if err := srv.Serve(ln); err != nil {
 			d.log.Error("serve", "err", err)
 		}

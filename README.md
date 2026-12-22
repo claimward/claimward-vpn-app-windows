@@ -176,19 +176,20 @@ to the console.
 
 `install` registers the service through `github.com/go-mswin/svc`: automatic
 start, LocalSystem, restarted after 5 s and then 30 s when it fails (count
-reset after 24 h). It also registers an event-log source named
-`ClaimwardHelper`, which `uninstall` removes; `uninstall` waits up to 20 s for
+reset after 24 h). Only a crash restarts it (the process ending without a stop
+report, as a Go panic does); a handler error, such as a configuration that
+fails to load, does not. It also registers an event-log source named
+`ClaimwardHelper`, which `uninstall` removes. `uninstall` waits up to 20 s for
 the service to stop and fails, leaving the service in place, if it does not.
-Windows applies the restart actions to a stop with a non-zero exit code only
-from the next system start after the service was registered with that setting;
-a crash (the process ending without a stop report, as a Go panic does) is
-restarted either way. The helper logs a panic and its stack to
-`helper.log` and exits with code 2 so that a panic counts as a crash. If
-`uninstall` times out because the service stays in the stopping state, end
-`claimward-helper.exe` in Task Manager (or restart Windows) and run it again.
-`install.ps1` removes an event-log source named `ClaimwardHelper` left behind
-by a service that no longer exists, when its values are exactly the ones the
-helper writes, and leaves any other one alone (the install then fails).
+The helper logs a panic's type and stack (never its value) to `helper.log`,
+stops the tunnel within a bound, and exits with code 2 so that a panic counts
+as a crash. If `uninstall` times out because the service stays in the stopping
+state, end `claimward-helper.exe` in Task Manager (or restart Windows) and run
+it again.
+`install` adopts an event-log source named `ClaimwardHelper` left behind by a
+service that no longer exists when its values are exactly the ones the helper
+writes, and refuses a different one, leaving it untouched. `uninstall.ps1`
+removes such a leftover source.
 `install` refuses a `-config` path containing `%`. A service installed by an
 earlier release keeps its registration when the installer upgrades it.
 

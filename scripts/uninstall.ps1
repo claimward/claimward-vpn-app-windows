@@ -20,9 +20,10 @@ $helperExe = Join-Path $InstallDir 'claimward-helper.exe'
 
 # The event-log source svc registers for the service. A service removed without
 # the helper (the sc.exe fallback below, or an older uninstall.ps1) leaves it
-# behind, and the next install is then refused. It is removed only when the
+# behind (the next install would adopt it). It is removed only when the
 # service does not exist and the key holds exactly the values svc writes, and
-# nothing else.
+# nothing else. This is the only copy of this check: install adopts such a
+# source by itself.
 function Remove-OrphanEventSource([string]$Name) {
     if (Get-Service -Name $Name -ErrorAction SilentlyContinue) { return }
     $path = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$Name"

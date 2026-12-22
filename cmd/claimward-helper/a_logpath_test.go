@@ -29,9 +29,6 @@ func TestLogPathTrustedJudgesAnExistingFileByItsOwner(t *testing.T) {
 	if logPathTrusted(p) {
 		t.Fatal("a regular file of another owner was trusted")
 	}
-	if !logPathTrusted(filepath.Join(dir, "absent.log")) {
-		t.Fatal("an absent path was refused")
-	}
 }
 
 // An absent path is trusted, and a failed Lstat must be answered as such,

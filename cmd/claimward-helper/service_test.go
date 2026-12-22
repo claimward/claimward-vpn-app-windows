@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -39,7 +40,7 @@ func TestServiceConfigKeepsTheRegistration(t *testing.T) {
 		{Type: svc.ActionRestart, Delay: 30 * time.Second},
 		{Type: svc.ActionNone},
 	}
-	if !reflect.DeepEqual(c.Recovery.Actions, want) || c.Recovery.ResetPeriod != 24*time.Hour || c.Recovery.Disabled {
+	if !reflect.DeepEqual(c.Recovery.Actions, want) || c.Recovery.ResetPeriod != 24*time.Hour || c.Recovery.Disabled || c.Recovery.CrashOnly {
 		t.Errorf("recovery %+v", c.Recovery)
 	}
 	// Not enabled until the privileges wintun and WireGuard need are measured.
@@ -97,13 +98,11 @@ func TestInstallService(t *testing.T) {
 	}
 }
 
-func running(string) (svc.ServiceStatus, error) { return svc.ServiceStatus{State: svc.Running}, nil }
-
 func TestUninstallService(t *testing.T) {
 	var name string
 	var timeout time.Duration
 	var out bytes.Buffer
-	m := manager{uninstall: func(n string, d time.Duration) error { name, timeout = n, d; return nil }, status: running, out: &out}
+	m := manager{uninstall: func(n string, d time.Duration) error { name, timeout = n, d; return nil }, out: &out}
 	if err := m.uninstallService(); err != nil {
 		t.Fatal(err)
 	}
@@ -123,79 +122,10 @@ func TestUninstallService(t *testing.T) {
 	}
 }
 
-// A service that is still stopping (an earlier uninstall timed out) is waited
-// for before uninstall asks again, and never reported removed while it is not.
-func TestUninstallWaitsForAStoppingService(t *testing.T) {
-	states := []svc.State{svc.StopPending, svc.StopPending, svc.Stopped}
-	polls, slept, uninstalled := 0, 0, 0
-	m := manager{
-		status: func(string) (svc.ServiceStatus, error) {
-			s := states[min(polls, len(states)-1)]
-			polls++
-			return svc.ServiceStatus{State: s}, nil
-		},
-		sleep: func(d time.Duration) {
-			slept++
-			if d != pollInterval {
-				t.Errorf("slept %v", d)
-			}
-		},
-		uninstall: func(string, time.Duration) error { uninstalled++; return nil },
-		out:       io.Discard,
-	}
-	if err := m.uninstallService(); err != nil {
-		t.Fatal(err)
-	}
-	if polls != 3 || slept != 2 || uninstalled != 1 {
-		t.Errorf("polls %d, sleeps %d, uninstalls %d", polls, slept, uninstalled)
-	}
-
-	// A service that stays STOP_PENDING is an error that names the way out.
-	slept, uninstalled = 0, 0
-	m.status = func(string) (svc.ServiceStatus, error) { return svc.ServiceStatus{State: svc.StopPending}, nil }
-	err := m.uninstallService()
-	if !errors.Is(err, svc.ErrTimeout) || !strings.Contains(err.Error(), "Task Manager") || uninstalled != 0 {
-		t.Errorf("stuck service: %v (uninstalls %d)", err, uninstalled)
-	}
-	if want := int(uninstallTimeout / pollInterval); slept != want {
-		t.Errorf("slept %d times, want %d", slept, want)
-	}
-
-	// A running service, or a status that cannot be read, goes straight to uninstall.
-	for _, st := range []func(string) (svc.ServiceStatus, error){
-		func(string) (svc.ServiceStatus, error) { return svc.ServiceStatus{State: svc.Running}, nil },
-		func(string) (svc.ServiceStatus, error) { return svc.ServiceStatus{}, errors.New("denied") },
-	} {
-		slept, uninstalled = 0, 0
-		m.status = st
-		if err := m.uninstallService(); err != nil || slept != 0 || uninstalled != 1 {
-			t.Errorf("err %v, sleeps %d, uninstalls %d", err, slept, uninstalled)
-		}
-	}
-}
-
-// Without a status function there is nothing to wait for: uninstall goes
-// straight ahead, and nothing panics.
-func TestUninstallWithoutStatusDoesNotWait(t *testing.T) {
-	uninstalled := 0
-	m := manager{uninstall: func(string, time.Duration) error { uninstalled++; return nil }, out: io.Discard}
-	var err error
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				t.Errorf("waitStopping used a missing status function: %v", r)
-			}
-		}()
-		err = m.uninstallService()
-	}()
-	if err != nil || uninstalled != 1 {
-		t.Errorf("err %v, uninstalls %d", err, uninstalled)
-	}
-}
-
-// A stop timeout inside uninstall says the service is still there.
+// A stop timeout inside uninstall (svc waits for a service that is stopping)
+// says the service is still there, and the way out.
 func TestUninstallTimeoutNamesTheWayOut(t *testing.T) {
-	m := manager{uninstall: func(string, time.Duration) error { return svc.ErrTimeout }, status: running, out: io.Discard}
+	m := manager{uninstall: func(string, time.Duration) error { return svc.ErrTimeout }, out: io.Discard}
 	err := m.uninstallService()
 	if !errors.Is(err, svc.ErrTimeout) || !strings.Contains(err.Error(), "was not removed") || !strings.Contains(err.Error(), "Task Manager") {
 		t.Errorf("timeout: %v", err)
@@ -203,7 +133,8 @@ func TestUninstallTimeoutNamesTheWayOut(t *testing.T) {
 }
 
 // A panic anywhere in the handler, the start included, is logged with its
-// stack and ends the process with exit code 2 instead of a clean stop.
+// stack and ends the process with exit code 2 instead of a clean stop. The
+// log names the type of the panic value and never the value itself.
 func TestHandlerPanicEndsTheProcess(t *testing.T) {
 	for name, d := range map[string]daemon{
 		"in start": {load: func(string) (*helper.Config, error) { panic("boom in load") }},
@@ -220,8 +151,12 @@ func TestHandlerPanicEndsTheProcess(t *testing.T) {
 			if code != 2 {
 				t.Errorf("exit code %d, want 2", code)
 			}
-			if out := buf.String(); !strings.Contains(out, "boom in load") || !strings.Contains(out, "stack=") || !strings.Contains(out, "service_test.go") {
-				t.Errorf("log lacks the panic or its stack: %q", out)
+			out := buf.String()
+			if !strings.Contains(out, "panic_type=string") || !strings.Contains(out, "stack=") || !strings.Contains(out, "service_test.go") {
+				t.Errorf("log lacks the panic type or its stack: %q", out)
+			}
+			if strings.Contains(out, "boom in load") {
+				t.Errorf("the panic value is in the log: %q", out)
 			}
 		})
 	}
@@ -241,8 +176,161 @@ func TestHandlerPanicAfterStart(t *testing.T) {
 	code := -1
 	d.exit = func(c int) { code = c }
 	_ = d.handler("x")(context.Background(), func() { panic("boom in ready") })
-	if code != 2 || !strings.Contains(buf.String(), "boom in ready") {
+	if code != 2 || !strings.Contains(buf.String(), "panic_type=string") || strings.Contains(buf.String(), "boom in ready") {
 		t.Errorf("exit %d, log %q", code, buf.String())
+	}
+	if !strings.Contains(buf.String(), "claimward-helper stopped") {
+		t.Errorf("the crash did not take the daemon down: %q", buf.String())
+	}
+	if helperclient.New(sock).Available() {
+		t.Error("the socket still answers after the crash")
+	}
+}
+
+// A panic while the service is being stopped on request is logged and returned
+// as an error: the process is not ended with exit code 2, because the
+// operator asked for the stop (svc tells the SCM exit code 0).
+func TestHandlerPanicDuringARequestedStop(t *testing.T) {
+	var buf bytes.Buffer
+	dir := shortDir(t)
+	d := testDaemon(t, filepath.Join(dir, "h.sock"), slog.New(slog.NewTextHandler(&buf, nil)))
+	d.exit = func(c int) { t.Errorf("a requested stop ended the process with %d", c) }
+	// A listener whose Close panics stands for a failing shutdown.
+	d.listen = func(s, _ string) (net.Listener, error) { return &panicCloseListener{Listener: mustListen(t, s)}, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := d.handler("x")(ctx, func() {})
+	if err == nil || !strings.Contains(err.Error(), "panic while stopping") {
+		t.Errorf("returned %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "panic_type=string") || !strings.Contains(out, "stack=") || strings.Contains(out, "boom in close") {
+		t.Errorf("log %q", out)
+	}
+}
+
+// shortDir is a directory whose path leaves room for a unix socket name.
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "cwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+type panicCloseListener struct{ net.Listener }
+
+func (l *panicCloseListener) Close() error { l.Listener.Close(); panic("boom in close") }
+
+func mustListen(t *testing.T, sock string) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ln
+}
+
+// A panic in the goroutine that serves is a crash as well: it is logged, the
+// socket is closed and the process ends with exit code 2.
+func TestServePanicIsACrash(t *testing.T) {
+	dir := shortDir(t)
+	sock := filepath.Join(dir, "h.sock")
+	var buf bytes.Buffer
+	d := testDaemon(t, sock, slog.New(slog.NewTextHandler(&buf, nil)))
+	exited := make(chan int, 1)
+	d.exit = func(c int) { exited <- c }
+	d.listen = func(s, _ string) (net.Listener, error) { return &panicAcceptListener{Listener: mustListen(t, s)}, nil }
+	stop, _, err := d.start("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case c := <-exited:
+		if c != 2 {
+			t.Errorf("exit code %d", c)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a panic in Serve did not end the process")
+	}
+	_ = stop
+	if out := buf.String(); !strings.Contains(out, "panic_type=string") || strings.Contains(out, "boom in accept") {
+		t.Errorf("log %q", out)
+	}
+}
+
+type failAcceptListener struct{ net.Listener }
+
+func (l *failAcceptListener) Accept() (net.Conn, error) { return nil, errors.New("accept broke") }
+
+// A serve that fails on its own ends the handler with an error, without
+// waiting for a stop: the Service Control Manager must see a failure, not a
+// service that only looks running.
+func TestServeFailureEndsTheHandlerWithAnError(t *testing.T) {
+	dir := shortDir(t)
+	sock := filepath.Join(dir, "h.sock")
+	var buf bytes.Buffer
+	d := testDaemon(t, sock, slog.New(slog.NewTextHandler(&buf, nil)))
+	d.listen = func(s, _ string) (net.Listener, error) { return &failAcceptListener{Listener: mustListen(t, s)}, nil }
+	done := make(chan error, 1)
+	go func() { done <- d.handler("x")(context.Background(), func() {}) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "stopped serving") || !strings.Contains(err.Error(), "accept broke") {
+			t.Errorf("returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a failed Serve left the handler waiting")
+	}
+}
+
+type panicAcceptListener struct{ net.Listener }
+
+func (l *panicAcceptListener) Accept() (net.Conn, error) { panic("boom in accept") }
+
+// A stop that hangs does not keep a crashing process alive, and one that
+// panics does not either; a stop that works is called once.
+func TestCrashStopsTheTunnelBounded(t *testing.T) {
+	var buf bytes.Buffer
+	codes := 0
+	d := daemon{log: slog.New(slog.NewTextHandler(&buf, nil)), exit: func(int) { codes++ }, stopWait: 50 * time.Millisecond}
+	calls := 0
+	d.crash("x", func() { calls++ })
+	if calls != 1 || codes != 1 {
+		t.Errorf("stop called %d times, exit %d", calls, codes)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	start := time.Now()
+	d.crash("x", func() { <-release })
+	if time.Since(start) > 5*time.Second || codes != 2 {
+		t.Errorf("a hanging stop held the crash %v, exits %d", time.Since(start), codes)
+	}
+	d.crash("x", func() { panic("boom in stop") })
+	if codes != 3 || strings.Contains(buf.String(), "boom in stop") {
+		t.Errorf("a panicking stop: exits %d, log %q", codes, buf.String())
+	}
+}
+
+// With no exit function the crash ends the real process with exit code 2:
+// the test binary runs itself and looks at how it died.
+func TestCrashEndsTheProcessWithCode2(t *testing.T) {
+	if os.Getenv("CLAIMWARD_TEST_CRASH") == "1" {
+		d := daemon{log: slog.New(slog.NewTextHandler(os.Stderr, nil))}
+		d.crash("secret-token-value", nil)
+		os.Exit(0) // not reached: crash ended the process
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCrashEndsTheProcessWithCode2$")
+	cmd.Env = append(os.Environ(), "CLAIMWARD_TEST_CRASH=1")
+	out, err := cmd.CombinedOutput()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 2 {
+		t.Fatalf("exit: %v, output %q", err, out)
+	}
+	if !strings.Contains(string(out), "panic_type=string") || strings.Contains(string(out), "secret-token-value") {
+		t.Errorf("output %q", out)
 	}
 }
 
@@ -380,7 +468,58 @@ func TestRunConsoleReturnsTheHandlersError(t *testing.T) {
 	}
 }
 
+// A log path that is a link, or a file of an untrusted owner, is not written
+// to: the log goes to stderr and the target is left alone.
+func TestOpenLogRefusesAnUntrustedPath(t *testing.T) {
+	defer func() { slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil))) }()
+	dir := t.TempDir()
+	config := filepath.Join(dir, "helper.json")
+	target := filepath.Join(dir, "target.txt")
+	if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "helper.log")
+	if err := os.Symlink(target, p); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	def := slog.Default()
+	log, closeLog := openLog(config, true)
+	log.Info("must not land in the target")
+	closeLog()
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Errorf("the link target was written: %q", b)
+	}
+	if slog.Default() != def {
+		t.Error("the default logger was replaced by a refused log")
+	}
+	// A regular file of an untrusted owner is refused too.
+	os.Remove(p)
+	if err := os.WriteFile(p, []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved := ownerCheck
+	defer func() { ownerCheck = saved }()
+	ownerCheck = func(string) (bool, error) { return false, nil }
+	log, closeLog = openLog(config, true)
+	log.Info("must not land in the log")
+	closeLog()
+	if b, _ := os.ReadFile(p); string(b) != "old\n" {
+		t.Errorf("an untrusted log was written: %q", b)
+	}
+	ownerCheck = func(string) (bool, error) { return false, errors.New("unreadable") }
+	if logPathTrusted(p) {
+		t.Error("an unreadable owner was trusted")
+	}
+	ownerCheck = func(string) (bool, error) { return true, nil }
+	if !logPathTrusted(p) || !logPathTrusted(filepath.Join(dir, "absent.log")) {
+		t.Error("a trusted regular file or an absent path was refused")
+	}
+}
+
 func TestOpenLogRotatesPast10MB(t *testing.T) {
+	saved := ownerCheck
+	defer func() { ownerCheck = saved }()
+	ownerCheck = func(string) (bool, error) { return true, nil }
 	dir := t.TempDir()
 	config := filepath.Join(dir, "helper.json")
 	p := filepath.Join(dir, "helper.log")

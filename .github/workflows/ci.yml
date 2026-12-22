@@ -40,8 +40,18 @@ jobs:
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
-      - name: govulncheck (both binaries)
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      # Pinned, so a new release cannot turn this job red by itself; renovate
+      # does not track it, so bump it by hand with the Go toolchain.
+      # Installed for the runner (GOOS unset), because `go run` with GOOS=windows
+      # would build a Windows executable the runner cannot start.
+      - name: govulncheck (install)
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+      - name: govulncheck (both binaries, linux)
+        run: govulncheck ./...
+      - name: govulncheck (both binaries, windows)
+        env:
+          GOOS: windows
+        run: govulncheck ./...
       - run: GOOS=windows GOARCH=amd64 go vet ./...
       - run: GOOS=windows GOARCH=arm64 go vet ./...
       - name: Tests (internal/ui at 100%)
@@ -63,7 +73,8 @@ jobs:
 
   mvvm:
     name: MVVM gate
-    uses: go-widgets/mvvmlint/.github/workflows/mvvmlint.yml@main
+    # Pinned to the commit of main read on 2026-12-22 (was @main).
+    uses: go-widgets/mvvmlint/.github/workflows/mvvmlint.yml@057d0192225511c09ebf7a6ed1631d18be7d0e91
     with:
       # The reusable workflow still defaults to 1.27.1, below this module's go directive.
       go-version: '1.27.5'
@@ -93,7 +104,8 @@ jobs:
           cache: true
       - uses: actions/checkout@v7
         with:
-          ref: v0.8.5
+          # The commit of the tag v0.8.5, which a tag can be moved off.
+          ref: 4a3ee82cdb2a618888446add3ef38a9a27c627b7
           path: old
           persist-credentials: false
       - run: go vet ./...
@@ -142,7 +154,7 @@ jobs:
           if ($fail -notmatch 'RESET_PERIOD[^:]*:\s*86400\b' -or $fail -notmatch 'RESTART -- Delay = 5000 milliseconds\.\s+RESTART -- Delay = 30000 milliseconds\.') { throw "recovery policy (5 s then 30 s, in that order): $fail" }
           $flag = (sc.exe qfailureflag ClaimwardHelper) -join "`n"
           Write-Host $flag
-          if ($flag -notmatch 'NONCRASH_FAILURES\s*:\s*TRUE') { throw "the recovery actions do not apply to a stop with a non-zero exit code: $flag" }
+          if ($flag -notmatch 'NONCRASH_FAILURES\s*:\s*TRUE') { throw "the recovery actions do not apply to a stop with a non-zero exit code (a handler error), only to a crash: $flag" }
           # The DACL must be exactly the one the helper pins (serviceSDDL in
           # service.go), not merely contain the interactive-users entry. The
           # pinned DACL equals what Windows gives a new service, so this cannot
@@ -193,8 +205,9 @@ jobs:
           $src = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\ClaimwardHelper'
           if (Test-Path $src) { throw 'the event-log source survived uninstall' }
 
-          # Uninstall, then install again: svc refuses an event source that
-          # already exists, so a source left behind would fail here.
+          # Uninstall, then install again: a source left behind by the
+          # uninstall would be adopted, so this checks the reinstall registers
+          # (and uninstall removes) the source explicitly, below.
           & "$pkg\install.ps1" -Server https://vpn.example.org -Provider github -GitHubClientId Iv1.ci
           Start-Sleep -Seconds 3
           if ((Get-Service ClaimwardHelper).Status -ne 'Running') { Get-Content C:\ProgramData\Claimward\helper.log -ErrorAction SilentlyContinue; throw 'ClaimwardHelper is not Running after a reinstall' }
@@ -232,6 +245,36 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "$what`: the helper does not answer on its socket" }
           }
           function Get-ServicePid { (Get-CimInstance Win32_Service -Filter "Name='$name'").ProcessId }
+          # Run the installer over the running service with extra test-seam
+          # arguments, which it must fail on with an error matching $pattern.
+          # $restarted says whether it got as far as stopping the helper: then
+          # the process id must have CHANGED (the helper was stopped and started
+          # again by the installer's finally), else it must be the same one.
+          # The installed program set must also be byte for byte what it was.
+          function Get-SetHash([string]$dir = "$env:ProgramFiles\Claimward") {
+            ('claimward-app.exe', 'claimward-helper.exe', 'wintun.dll' | ForEach-Object {
+              (Get-FileHash -LiteralPath "$dir\$_" -Algorithm SHA256).Hash
+            }) -join ','
+          }
+          # $keep names a directory the case plants and the installer must
+          # leave alone: it is not counted as "left behind".
+          function Assert-InstallFails([hashtable]$extra, [string]$pattern, [bool]$restarted, [string]$what, [string[]]$keep = @()) {
+            $before = Get-ServicePid
+            $hashBefore = Get-SetHash
+            $msg = $null
+            try { & "$pkg\install.ps1" @inst @extra } catch { $msg = "$_" }
+            if (-not $msg) { throw "$what`: install.ps1 succeeded" }
+            Write-Host "$what`: expected failure: $msg"
+            if ($msg -notmatch $pattern) { throw "$what`: the failure is not the expected one ($pattern): $msg" }
+            Assert-Running $what
+            if ((Get-SetHash) -ne $hashBefore) { throw "$what`: the installed program set changed" }
+            foreach ($left in "$env:ProgramFiles\Claimward.new", "$env:ProgramFiles\Claimward.old") {
+              if ($keep -notcontains $left -and (Test-Path -LiteralPath $left)) { throw "$what`: $left was left behind" }
+            }
+            $after = Get-ServicePid
+            if ($restarted -and $after -eq $before) { throw "$what`: the helper was not stopped and started again (pid $before)" }
+            if (-not $restarted -and $after -ne $before) { throw "$what`: the helper was restarted although the installer refused before stopping it" }
+          }
           # Kill the helper the way a crash does: the SCM must start it again
           # (5 s for the first restart). A requested stop must NOT restart it:
           # that is the control showing the check can tell the two apart.
@@ -246,8 +289,15 @@ jobs:
             if ($now.State -ne 'Running' -or $now.ProcessId -eq $before) { throw "$what`: the SCM did not restart a killed helper (state $($now.State))" }
             Assert-Running "$what, after the restart"
             Stop-Service $name
-            Start-Sleep -Seconds 12
-            if ((Get-Service $name).Status -ne 'Stopped') { throw "$what`: control: a requested stop was followed by a restart" }
+            # Watch for longer than the longest restart delay (30 s): a stop
+            # that was wrongly treated as a failure would be this service's
+            # second one, restarted after 30 s, which a shorter wait cannot see.
+            $until = (Get-Date).AddSeconds(40)
+            do {
+              Start-Sleep -Seconds 1
+              $st = (Get-Service $name).Status
+              if ($st -ne 'Stopped') { throw "$what`: control: a requested stop was followed by a restart (state $st)" }
+            } while ((Get-Date) -lt $until)
             Start-Service $name
             Assert-Running "$what, after a manual start"
           }
@@ -257,10 +307,19 @@ jobs:
           # and recovers from a kill, and this build's uninstall removes it.
           & "$oldpkg\install.ps1" @inst
           Assert-Running 'v0.8.5'
-          Write-Host "v0.8.5 registration:"; sc.exe qfailure $name; sc.exe qfailureflag $name; sc.exe sdshow $name
+          Write-Host "v0.8.5 registration:"; sc.exe qfailure $name; sc.exe sdshow $name
+          # The premise of the upgrade step below: v0.8.5 never set the flag
+          # that applies the restart actions to a handler error. If this ever
+          # reads TRUE, the check after the upgrade proves nothing.
+          $oldflag = (sc.exe qfailureflag $name) -join "`n"
+          Write-Host $oldflag
+          if ($oldflag -notmatch 'NONCRASH_FAILURES\s*:\s*FALSE') { throw "v0.8.5 already applies the recovery actions to a handler error: $oldflag" }
           if (Test-Path $src) { Write-Host 'v0.8.5 registered an event-log source' } else { Write-Host 'v0.8.5 registered no event-log source' }
           & "$pkg\install.ps1" -Server https://vpn.example.org -Provider github -GitHubClientId Iv1.ci
           Assert-Running 'upgrade'
+          $newflag = (sc.exe qfailureflag $name) -join "`n"
+          Write-Host $newflag
+          if ($newflag -notmatch 'NONCRASH_FAILURES\s*:\s*TRUE') { throw "the upgrade did not make a handler error restart the service: $newflag" }
           $ver = (& "$env:ProgramFiles\Claimward\claimward-helper.exe" version) -join ' '
           Write-Host "after the upgrade: $ver"
           if ($ver -notmatch '\bci\b') { throw "the upgrade did not replace the helper: $ver" }
@@ -272,34 +331,153 @@ jobs:
           Assert-Running 'reinstall after an upgraded service'
           if (-not (Test-Path $src)) { throw 'the reinstall did not register the event-log source' }
           Test-CrashRecovery 'a fresh install of this build'
-          & "$env:ProgramFiles\Claimward\uninstall.ps1" -RemoveData
+          # A re-run of the installer over the running service stops it; when
+          # sc.exe cannot even be launched, the installer must fail visibly
+          # AND leave the helper running.
+          Assert-InstallFails @{ ScExe = "$env:TEMP\no-such-dir\sc.exe" } 'no-such-dir' $true 'a re-install whose sc.exe cannot be launched'
+          # A failure anywhere between the stop and the end (the seam fails
+          # right after the stop) must leave the helper running too.
+          Assert-InstallFails @{ TestFailAfterStop = $true } 'forced failure after the stop' $true 'a re-install failing after the stop'
+          # -ScExe is refused before anything is stopped unless it is a fully
+          # qualified path to sc.exe: no PATH or working-directory lookup.
+          Assert-InstallFails @{ ScExe = 'sc.exe' } 'fully qualified' $false 'a bare -ScExe'
+          Assert-InstallFails @{ ScExe = '.\sc.exe' } 'fully qualified' $false 'a relative -ScExe'
+          Assert-InstallFails @{ ScExe = 'C:\Windows\System32\cmd.exe' } 'fully qualified' $false 'an -ScExe that is not sc.exe'
+          Assert-InstallFails @{ ScExe = "$env:SystemRoot\System32\sc.exe:x\sc.exe" } 'fully qualified' $false 'an -ScExe refused by the stricter path validation'
+          Assert-InstallFails @{ ScExe = '\\?\C:\Windows\System32\sc.exe' } 'fully qualified' $false 'an -ScExe with a device prefix'
+          # A failure in the middle of copying a DIFFERENT build's files (v0.8.5)
+          # must leave the installed set untouched and the helper running (it
+          # was not even stopped); a failure after the previous set was put
+          # aside must put it back and start the helper again. Assert-InstallFails
+          # compares the hashes of all three installed files before and after.
+          Assert-InstallFails @{ Source = $oldpkg; TestFailMidCopy = $true } 'middle of the copy' $false 'a re-install failing in the middle of the copy'
+          Assert-InstallFails @{ Source = $oldpkg; TestFailMidSwap = $true } 'middle of the swap' $true 'a re-install failing in the middle of the swap'
+          # A stop that fails after the service has stopped cannot be forced
+          # from outside; TestFailAfterStop above throws right after
+          # Stop-Service, where the restart flag used to be unset.
+
+          # An -ScExe that exists but is a directory named sc.exe is refused
+          # before anything is stopped.
+          $scdir = Join-Path $env:RUNNER_TEMP 'scdir\sc.exe'
+          New-Item -ItemType Directory -Force $scdir | Out-Null
+          Assert-InstallFails @{ ScExe = $scdir } 'fully qualified' $false 'an -ScExe that is a directory'
+
+          # A file of the installed set held open: the directory cannot be set
+          # aside, the installer fails cleanly (after having stopped the helper,
+          # which it starts again) and nothing is changed.
+          $held = [System.IO.File]::Open("$env:ProgramFiles\Claimward\claimward-app.exe", 'Open', 'Read', 'Read')
+          try {
+            Assert-InstallFails @{} 'denied|another process|in use|cannot access' $true 'a re-install while an installed file is open'
+          } finally { $held.Dispose() }
+
+          # Ownership and reparse-point checks before a removal: a link planted
+          # where the installer stages or sets aside files is refused before
+          # anything is stopped, and what the link points to is not touched.
+          $canaryDir = Join-Path $env:RUNNER_TEMP 'junction-target'
+          New-Item -ItemType Directory -Force $canaryDir | Out-Null
+          Set-Content -LiteralPath "$canaryDir\canary.txt" -Value 'keep'
+          function New-Junction([string]$link) {
+            cmd /c mklink /J "$link" "$canaryDir" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "could not create the junction $link" }
+          }
+          function Assert-CanaryIntact([string]$what) {
+            if ((Get-Content -LiteralPath "$canaryDir\canary.txt" -ErrorAction SilentlyContinue) -ne 'keep') { throw "$what`: the link target was touched" }
+            if (@(Get-ChildItem -LiteralPath $canaryDir -Force).Count -ne 1) { throw "$what`: the link target holds other files now" }
+          }
+          foreach ($leftover in "$env:ProgramFiles\Claimward.new", "$env:ProgramFiles\Claimward.old") {
+            New-Junction $leftover
+            Assert-InstallFails @{} 'reparse point' $false "an install with a link planted at $leftover" @($leftover)
+            Assert-CanaryIntact "an install with a link planted at $leftover"
+            cmd /c rmdir "$leftover"
+            if (Test-Path -LiteralPath $leftover) { throw "could not remove the junction $leftover" }
+          }
+
+          # An interrupted install: the previous set is set aside and the
+          # installation directory is missing. The next run puts it back first
+          # (here it then fails mid-copy: the previous set is what remains) and
+          # a complete run ends consistent.
+          $installed = "$env:ProgramFiles\Claimward"
+          $hashPrev = Get-SetHash
+          Stop-Service $name
+          Move-Item -LiteralPath $installed -Destination "$installed.old"
+          $msg = $null
+          try { & "$pkg\install.ps1" @inst -Source $oldpkg -TestFailMidCopy } catch { $msg = "$_" }
+          if (-not $msg -or $msg -notmatch 'middle of the copy') { throw "an install after an interrupted one: not the expected failure: $msg" }
+          if ((Get-SetHash) -ne $hashPrev) { throw 'an install after an interrupted one: the previous set was not put back' }
+          foreach ($left in "$installed.new", "$installed.old") {
+            if (Test-Path -LiteralPath $left) { throw "an install after an interrupted one: $left was left behind" }
+          }
+          & "$pkg\install.ps1" @inst
+          Assert-Running 'a complete install after an interrupted one'
+          if ((Get-SetHash) -ne (Get-SetHash $pkg)) { throw 'a complete install after an interrupted one: the installed set is not this build''s' }
+          if ((Get-SetHash) -ne $hashPrev) { throw 'a complete install after an interrupted one: not the same build as before' }
+
+          # The data directory carries only the intended ACL: protected, SYSTEM
+          # and Administrators, the group read-only.
+          $gsid = (Get-LocalGroup -Name 'Claimward Users').SID.Value
+          $dacl = Get-Acl C:\ProgramData\Claimward
+          if (-not $dacl.AreAccessRulesProtected) { throw 'the data directory inherits permissions' }
+          foreach ($ace in $dacl.Access) {
+            $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            if ($sid -notin 'S-1-5-18', 'S-1-5-32-544', $gsid) { throw "the data directory grants access to $sid" }
+            if ($sid -eq $gsid -and ($ace.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Write)) { throw 'the group may write in the data directory' }
+          }
+
+          # Uninstall with a link at one of the leftover names: it is reported
+          # and left, the target is not touched, the rest is removed.
+          New-Item -ItemType Directory -Force "$installed.old" | Out-Null
+          Set-Content -LiteralPath "$installed.old\stale.txt" -Value 'x'
+          New-Junction "$installed.new"
+          $umsg = $null
+          try { & "$installed\uninstall.ps1" -RemoveData } catch { $umsg = "$_" }
+          if (-not $umsg) { throw 'uninstall succeeded with a link planted at the staging directory' }
+          Write-Host "expected failure: $umsg"
+          Assert-CanaryIntact 'uninstall with a link planted'
           if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'the service survived uninstall' }
+          if (Test-Path -LiteralPath $installed) { throw 'the program folder survived uninstall' }
+          if (Test-Path -LiteralPath "$installed.old") { throw 'Claimward.old survived uninstall' }
+          cmd /c rmdir "$installed.new"
+          # Leftovers of an interrupted install are removed by uninstall.
+          foreach ($left in "$installed.old", "$installed.new") {
+            New-Item -ItemType Directory -Force "$left\sub" | Out-Null
+            Set-Content -LiteralPath "$left\sub\stale.txt" -Value 'x'
+          }
+          & "$pkg\uninstall.ps1" -RemoveData
+          foreach ($left in "$installed.old", "$installed.new") {
+            if (Test-Path -LiteralPath $left) { throw "$left survived uninstall" }
+          }
 
           # 2. An event-log source left behind by a service that no longer
-          # exists. Control: the helper's own install refuses it (svc will not
-          # take over a source it did not create), so the scenario is real;
-          # then install.ps1 removes the leftover and installs.
+          # exists, holding exactly the values svc writes: install adopts it
+          # (svc v0.2.0), the service runs, and uninstall removes it.
           New-Item -Path $src -Force | Out-Null
           New-ItemProperty -Path $src -Name CustomSource -Value 1 -PropertyType DWord | Out-Null
           New-ItemProperty -Path $src -Name EventMessageFile -Value '%SystemRoot%\System32\EventCreate.exe' -PropertyType ExpandString | Out-Null
           New-ItemProperty -Path $src -Name TypesSupported -Value 7 -PropertyType DWord | Out-Null
-          & "$pkg\claimward-helper.exe" install -config C:\ProgramData\Claimward\helper.json
-          if ($LASTEXITCODE -eq 0) { throw 'control: install succeeded over an orphan event-log source, so the scenario proves nothing' }
-          if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'control: a failed install left a service behind' }
-          if (-not (Test-Path $src)) { throw 'control: the failed install removed a source it did not create' }
           & "$pkg\install.ps1" @inst
           Assert-Running 'install over an orphan event-log source'
           & "$env:ProgramFiles\Claimward\uninstall.ps1" -RemoveData
           if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'the service survived uninstall' }
           if (Test-Path $src) { throw 'the event-log source survived uninstall' }
 
-          # 3. An orphan source that is not the helper's own is left alone.
+          # 3. An orphan source that is not the helper's own is refused by the
+          # helper's install, for that reason, and left untouched; no service
+          # is left behind.
           New-Item -Path $src -Force | Out-Null
           New-ItemProperty -Path $src -Name EventMessageFile -Value 'C:\elsewhere\other.dll' -PropertyType ExpandString | Out-Null
+          $out = (& "$pkg\claimward-helper.exe" install -config C:\ProgramData\Claimward\helper.json 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host "refused with exit code $code`: $out"
+          if ($code -eq 0) { throw 'install went over a source that is not the helper''s own' }
+          if ($out -notmatch 'event source .* differs from what svc writes') { throw "install failed, but not because of the foreign event source: $out" }
+          if ((Get-ItemProperty -Path $src).EventMessageFile -ne 'C:\elsewhere\other.dll') { throw 'the foreign event-log source was modified' }
+          if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'a refused install left a service behind' }
+          # install.ps1 is refused the same way.
           $failed = $false
-          try { & "$pkg\install.ps1" @inst } catch { $failed = $true; Write-Host "refused, as it must: $_" }
-          if (-not $failed) { throw 'install went over a source that is not the helper''s own' }
-          if (-not (Test-Path $src)) { throw 'a foreign event-log source was removed' }
+          try { & "$pkg\install.ps1" @inst } catch { $failed = $true; Write-Host "install.ps1 refused, as it must: $_" }
+          if (-not $failed) { throw 'install.ps1 went over a source that is not the helper''s own' }
+          if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'a refused install.ps1 left a service behind' }
+          if ((Get-ItemProperty -Path $src).EventMessageFile -ne 'C:\elsewhere\other.dll') { throw 'the foreign event-log source was modified by install.ps1' }
           Remove-Item $src
           if (Test-Path "$env:ProgramFiles\Claimward") { Remove-Item -Recurse -Force "$env:ProgramFiles\Claimward" }
           if (Test-Path 'C:\ProgramData\Claimward') { Remove-Item -Recurse -Force 'C:\ProgramData\Claimward' }

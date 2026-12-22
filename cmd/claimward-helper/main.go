@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"time"
 
 	"github.com/claimward/claimward-vpn-client/pkg/helper"
 )
@@ -83,25 +84,37 @@ type daemon struct {
 	listen func(socket, group string) (net.Listener, error)
 	log    *slog.Logger
 	exit   func(code int) // ends the process; os.Exit when nil (tests replace it)
+
+	stopWait time.Duration // bound on the tunnel coming down in a crash; 10 s when zero
 }
 
 // start loads the configuration, listens and serves; stop takes the tunnel
-// down and closes the socket.
-func (d daemon) start(configPath string) (stop func(), err error) {
+// down and closes the socket. If serving ends with an error that nobody asked
+// for, the error is sent once on failed: a helper that no longer answers must
+// not stay "running".
+func (d daemon) start(configPath string) (stop func(), failed <-chan error, err error) {
 	cfg, err := d.load(configPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ln, err := d.listen(cfg.Socket, cfg.Group)
 	if err != nil {
-		return nil, fmt.Errorf("listen on %s: %w", cfg.Socket, err)
+		return nil, nil, fmt.Errorf("listen on %s: %w", cfg.Socket, err)
 	}
+	serveErr := make(chan error, 1)
 	srv := helper.New(*cfg, "windows", platform, d.log)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// A panic here is not the handler's: nothing else would see it.
+		defer func() {
+			if r := recover(); r != nil {
+				d.crash(r, func() { srv.Shutdown(); ln.Close() })
+			}
+		}()
 		if err := srv.Serve(ln); err != nil {
 			d.log.Error("serve", "err", err)
+			serveErr <- err
 		}
 	}()
 	d.log.Info("claimward-helper listening", "socket", cfg.Socket, "group", cfg.Group, "servers", cfg.Servers, "version", version)
@@ -110,7 +123,7 @@ func (d daemon) start(configPath string) (stop func(), err error) {
 		ln.Close()
 		<-done
 		d.log.Info("claimward-helper stopped")
-	}, nil
+	}, serveErr, nil
 }
 
 func main() {

@@ -41,8 +41,8 @@ github.com/go-macos/virtualdisplay v0.5.0 h1:V2TMkAXLUCYqZSfkfIz7YQkoh2+4/bz+ja4
 github.com/go-macos/virtualdisplay v0.5.0/go.mod h1:3hgrYzzH17hfjFnsZKq/kg0bIuB3mu2FK60BudhBqRc=
 github.com/go-mswin/d3d11 v0.3.0 h1:97vwif+uFbTBvOicU1acAb+CqfN1yKIeZBGAlTm77fY=
 github.com/go-mswin/d3d11 v0.3.0/go.mod h1:uYoPcvGm3f/S0WDrdrilWO5QagbXaSPPKRjnIzcDedw=
-github.com/go-mswin/svc v0.1.1 h1:DZZMM7CUifqS70Af752yreFB/2hKDe1nvmNczG5/2Ac=
-github.com/go-mswin/svc v0.1.1/go.mod h1:Mi/ul/ViYbGkMnjMOpRmGWFl+8iScWcn6/3MnFgLGxg=
+github.com/go-mswin/svc v0.2.0 h1:bYlXxcyFkHsC5Hi7C5AZqb3aYX2sggnDadFgsNHPjg8=
+github.com/go-mswin/svc v0.2.0/go.mod h1:Mi/ul/ViYbGkMnjMOpRmGWFl+8iScWcn6/3MnFgLGxg=
 github.com/go-mswin/win32 v0.8.0 h1:Zo0SU8v+BkJx5jReVr/gZ+ExFSP5uWkaxaxoeB0LThU=
 github.com/go-mswin/win32 v0.8.0/go.mod h1:FyPkYOKEmcfiUr+lQLLGcwyN8e7ZpmmdE5T6VD0mWx0=
 github.com/go-opentype/fonts v0.14.0 h1:WHw7k9gkHT1pu9B2yyvd0FWyQqn/4NKFQoKhvMYt3Mo=

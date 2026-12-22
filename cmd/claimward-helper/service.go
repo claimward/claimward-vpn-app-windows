@@ -57,6 +57,11 @@ func serviceConfig(exe, config string) svc.Config {
 				{Type: svc.ActionNone},
 			},
 			ResetPeriod: 24 * time.Hour,
+			// CrashOnly stays false: a stop with a non-zero exit code, as a
+			// handler error (a configuration that cannot be loaded) gives,
+			// is a failure the actions apply to, not only a process that
+			// dies. v0.8.5 registered the service without that flag;
+			// install.ps1 sets it when it upgrades such a service.
 		},
 		SDDL: serviceSDDL,
 	}
@@ -67,34 +72,11 @@ type manager struct {
 	install   func(svc.Config) error
 	uninstall func(name string, timeout time.Duration) error
 	exe       func() (string, error) // the absolute path of this executable
-	status    func(name string) (svc.ServiceStatus, error)
-	sleep     func(time.Duration)
 	out       io.Writer
 }
 
 // stopHint is what a person can do about a service that does not stop.
 const stopHint = "end claimward-helper.exe in Task Manager (or restart Windows) and run uninstall again"
-
-// pollInterval is how often uninstall looks at a service that is stopping.
-const pollInterval = 300 * time.Millisecond
-
-// waitStopping waits, up to uninstallTimeout, for a service that is already
-// stopping (an earlier uninstall timed out, or somebody stopped it): asking
-// it to stop again is refused by Windows while it is STOP_PENDING, so a retry
-// would fail at once and never reach the delete.
-func (m manager) waitStopping() error {
-	if m.status == nil {
-		return nil
-	}
-	for range int(uninstallTimeout / pollInterval) {
-		st, err := m.status(serviceName)
-		if err != nil || st.State != svc.StopPending {
-			return nil // uninstall reports what is wrong, or stops it itself
-		}
-		m.sleep(pollInterval)
-	}
-	return svc.ErrTimeout
-}
 
 func (m manager) installService(config string) error {
 	exe, err := m.exe()
@@ -112,11 +94,9 @@ func (m manager) installService(config string) error {
 }
 
 func (m manager) uninstallService() error {
-	err := m.waitStopping()
-	if err == nil {
-		err = m.uninstall(serviceName, uninstallTimeout)
-	}
-	if err != nil {
+	// svc waits for a service that is stopping (an earlier uninstall timed
+	// out, or somebody stopped it) and gives ErrTimeout if it never stops.
+	if err := m.uninstall(serviceName, uninstallTimeout); err != nil {
 		if errors.Is(err, svc.ErrNotInstalled) {
 			return fmt.Errorf("the service %s is not installed: %w", serviceName, err)
 		}
@@ -129,38 +109,74 @@ func (m manager) uninstallService() error {
 	return nil
 }
 
+// defaultCrashStopWait bounds how long a crash waits for the tunnel to come
+// down before the process ends anyway.
+const defaultCrashStopWait = 10 * time.Second
+
 // handler is the service body: the daemon, from the Service Control
 // Manager's start to its stop.
 func (d daemon) handler(config string) svc.Handler {
-	return func(ctx context.Context, ready func()) error {
-		// svc turns a panic into a clean "stopped, exit code 1", which the
-		// Service Control Manager does not treat as a crash on a service
-		// registered by v0.8.5 (it never had the non-crash recovery flag).
-		// So the panic is logged, with its stack, and the process ends
-		// without a stop report, as an unrecovered panic always did.
+	return func(ctx context.Context, ready func()) (err error) {
+		// svc turns a panic into "stopped, exit code 1". A panic with no stop
+		// requested is a crash of ours: it is logged, the tunnel is taken
+		// down, and the process ends with exit code 2 without a stop report,
+		// which the Service Control Manager restarts whatever the recovery
+		// flag. A panic while stopping on request is only logged: the
+		// operator asked for the service to be down, and the SCM is told so.
+		var stop func()
+		stopping := false
 		defer func() {
-			if r := recover(); r != nil {
-				d.crash(r)
+			r := recover()
+			if r == nil {
+				return
 			}
+			if stopping {
+				d.logPanic("panic while stopping the service", r)
+				err = fmt.Errorf("panic while stopping the service: %T", r)
+				return
+			}
+			d.crash(r, stop)
 		}()
-		stop, err := d.start(config)
+		var failed <-chan error
+		stop, failed, err = d.start(config)
 		if err != nil {
 			return err
 		}
 		ready()
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case serveErr := <-failed:
+			// Serving ended on its own: stop, and end with an error so that
+			// the Service Control Manager sees a failure (and applies the
+			// recovery actions) instead of a service that only looks running.
+			stopping = true
+			stop()
+			return fmt.Errorf("the helper stopped serving: %w", serveErr)
+		}
+		stopping = true
 		stop()
 		return nil
 	}
 }
 
-// crash logs a panic and its stack to helper.log and ends the process with
-// exit code 2, the status of an unrecovered Go panic. The stack holds
-// function names, file paths and argument words (pointers and integers), not
-// the contents of strings, so it carries no token or key.
-func (d daemon) crash(r any) {
-	d.log.Error("panic in the service; ending the process so that the recovery actions apply",
-		"panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+// logPanic logs a recovered panic to helper.log: the type of its value and
+// the stack, never the value, which may hold what the failing code held (a
+// token in an error text). The stack holds function names, file paths and
+// argument words (pointers and integers), not the contents of strings. Call
+// it from the deferred function that recovered, where the stack is the
+// panicking goroutine's.
+func (d daemon) logPanic(msg string, r any) {
+	d.log.Error(msg, "panic_type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
+}
+
+// crash logs a panic, takes the tunnel down with stop (nil when there is
+// nothing to stop; bounded by d.stopWait, whatever stop does) and ends the
+// process with exit code 2, the status of an unrecovered Go panic.
+func (d daemon) crash(r any, stop func()) {
+	d.logPanic("panic in the service; ending the process so that the recovery actions apply", r)
+	if stop != nil {
+		d.stopBounded(stop)
+	}
 	if d.exit != nil {
 		d.exit(2)
 		return
@@ -168,17 +184,67 @@ func (d daemon) crash(r any) {
 	os.Exit(2)
 }
 
+// stopBounded runs stop in its own goroutine and waits for it, up to
+// d.stopWait: the process is going to end, and a stop that hangs or panics
+// must not keep it alive.
+func (d daemon) stopBounded(stop func()) {
+	wait := d.stopWait
+	if wait <= 0 {
+		wait = defaultCrashStopWait
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if r := recover(); r != nil {
+				d.logPanic("panic while stopping after a panic", r)
+			}
+		}()
+		stop()
+	}()
+	select {
+	case <-done:
+	case <-time.After(wait):
+		d.log.Error("the tunnel did not come down in time; ending the process anyway", "wait", wait)
+	}
+}
+
 // runService runs the daemon under svc.Run, which is the Service Control
 // Manager's cycle in a service and the foreground until Ctrl+C otherwise.
 // After a requested stop the SCM is always told exit code 0, so what Run
-// returns is logged here: nobody else sees it.
-func runService(run func(string, svc.Handler) error, d daemon, config string, inService bool) error {
-	err := run(serviceName, d.handler(config))
+// returns is logged here: nobody else sees it. A panic outside the handler
+// is a crash too.
+func runService(run func(string, svc.Handler) error, d daemon, config string, inService bool) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			d.crash(r, nil)
+		}
+	}()
+	err = run(serviceName, d.handler(config))
 	if err != nil && inService {
 		d.log.Error("service ended with an error", "err", err)
 	}
 	return err
 }
+
+// logPathTrusted is true when p does not exist, or is a regular file (no link,
+// no reparse point) owned by SYSTEM or the Administrators. The service runs
+// with high privileges: it writes only to a file it can vouch for.
+func logPathTrusted(p string) bool {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	if !fi.Mode().IsRegular() {
+		return false
+	}
+	ok, err := ownerCheck(p)
+	return err == nil && ok
+}
+
+// ownerCheck is replaceable by tests: whose files a test creates depends on
+// the account that runs it.
+var ownerCheck = ownedByTrusted
 
 // openLog is helper.log beside the configuration, under the directory's
 // ACL (SYSTEM and Administrators), started afresh past 10 MB. From a
@@ -188,6 +254,9 @@ func openLog(config string, inService bool) (*slog.Logger, func()) {
 		return slog.New(slog.NewTextHandler(os.Stderr, nil)), func() {}
 	}
 	p := filepath.Join(filepath.Dir(config), "helper.log")
+	if !logPathTrusted(p) {
+		return slog.New(slog.NewTextHandler(os.Stderr, nil)), func() {}
+	}
 	if fi, err := os.Stat(p); err == nil && fi.Size() > maxLogSize {
 		_ = os.Rename(p, p+".1")
 	}

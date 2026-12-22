@@ -49,7 +49,7 @@ if (Get-Service -Name 'ClaimwardHelper' -ErrorAction SilentlyContinue) {
         if ($LASTEXITCODE -ne 0) { throw "claimward-helper uninstall failed ($LASTEXITCODE); if the service is stuck stopping, end claimward-helper.exe in Task Manager (or restart Windows) and run this script again" }
     } else {
         Stop-Service -Name 'ClaimwardHelper' -Force
-        & sc.exe delete ClaimwardHelper | Out-Null
+        & (Join-Path $env:SystemRoot 'System32\sc.exe') delete ClaimwardHelper | Out-Null
     }
 }
 Remove-OrphanEventSource 'ClaimwardHelper'

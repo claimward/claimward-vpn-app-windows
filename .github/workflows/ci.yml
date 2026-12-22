@@ -250,14 +250,25 @@ jobs:
           # $restarted says whether it got as far as stopping the helper: then
           # the process id must have CHANGED (the helper was stopped and started
           # again by the installer's finally), else it must be the same one.
+          # The installed program set must also be byte for byte what it was.
+          function Get-SetHash {
+            ('claimward-app.exe', 'claimward-helper.exe', 'wintun.dll' | ForEach-Object {
+              (Get-FileHash -LiteralPath "$env:ProgramFiles\Claimward\$_" -Algorithm SHA256).Hash
+            }) -join ','
+          }
           function Assert-InstallFails([hashtable]$extra, [string]$pattern, [bool]$restarted, [string]$what) {
             $before = Get-ServicePid
+            $hashBefore = Get-SetHash
             $msg = $null
             try { & "$pkg\install.ps1" @inst @extra } catch { $msg = "$_" }
             if (-not $msg) { throw "$what`: install.ps1 succeeded" }
             Write-Host "$what`: expected failure: $msg"
             if ($msg -notmatch $pattern) { throw "$what`: the failure is not the expected one ($pattern): $msg" }
             Assert-Running $what
+            if ((Get-SetHash) -ne $hashBefore) { throw "$what`: the installed program set changed" }
+            foreach ($left in "$env:ProgramFiles\Claimward.new", "$env:ProgramFiles\Claimward.old") {
+              if (Test-Path -LiteralPath $left) { throw "$what`: $left was left behind" }
+            }
             $after = Get-ServicePid
             if ($restarted -and $after -eq $before) { throw "$what`: the helper was not stopped and started again (pid $before)" }
             if (-not $restarted -and $after -ne $before) { throw "$what`: the helper was restarted although the installer refused before stopping it" }
@@ -330,6 +341,18 @@ jobs:
           Assert-InstallFails @{ ScExe = 'sc.exe' } 'fully qualified' $false 'a bare -ScExe'
           Assert-InstallFails @{ ScExe = '.\sc.exe' } 'fully qualified' $false 'a relative -ScExe'
           Assert-InstallFails @{ ScExe = 'C:\Windows\System32\cmd.exe' } 'fully qualified' $false 'an -ScExe that is not sc.exe'
+          Assert-InstallFails @{ ScExe = "$env:SystemRoot\System32\sc.exe:x\sc.exe" } 'fully qualified' $false 'an -ScExe refused by the stricter path validation'
+          Assert-InstallFails @{ ScExe = '\\?\C:\Windows\System32\sc.exe' } 'fully qualified' $false 'an -ScExe with a device prefix'
+          # A failure in the middle of copying a DIFFERENT build's files (v0.8.5)
+          # must leave the installed set untouched and the helper running (it
+          # was not even stopped); a failure after the previous set was put
+          # aside must put it back and start the helper again. Assert-InstallFails
+          # compares the hashes of all three installed files before and after.
+          Assert-InstallFails @{ Source = $oldpkg; TestFailMidCopy = $true } 'middle of the copy' $false 'a re-install failing in the middle of the copy'
+          Assert-InstallFails @{ Source = $oldpkg; TestFailMidSwap = $true } 'middle of the swap' $true 'a re-install failing in the middle of the swap'
+          # A stop that fails after the service has stopped cannot be forced
+          # from outside; TestFailAfterStop above throws right after
+          # Stop-Service, where the restart flag used to be unset.
           & "$env:ProgramFiles\Claimward\uninstall.ps1" -RemoveData
           if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'the service survived uninstall' }
 

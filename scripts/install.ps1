@@ -48,18 +48,30 @@ param(
     [string]$ScExe = '',
     # FOR TESTS ONLY. Fails the installation right after the helper is stopped.
     [Parameter(DontShow)]
-    [switch]$TestFailAfterStop
+    [switch]$TestFailAfterStop,
+    # FOR TESTS ONLY. Fails the installation while the new files are being
+    # copied (after the first one), before anything is replaced.
+    [Parameter(DontShow)]
+    [switch]$TestFailMidCopy,
+    # FOR TESTS ONLY. Fails the installation after the previous files were set
+    # aside and before the new ones are in place.
+    [Parameter(DontShow)]
+    [switch]$TestFailMidSwap
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
 
-# Judged before anything is changed: a bare or relative name would bring back
-# a PATH or working-directory lookup in this elevated session. (A drive-letter
-# or UNC prefix is tested rather than IsPathFullyQualified, which Windows
-# PowerShell 5.1 does not have.)
-if ($ScExe -and ($ScExe -notmatch '^([A-Za-z]:[\\/]|\\\\[^\\/])' -or [System.IO.Path]::GetFileName($ScExe) -ine 'sc.exe')) {
-    throw "-ScExe must be a fully qualified path to sc.exe: $ScExe"
+# Judged before anything is changed, strictly: a bare or relative name would
+# bring back a PATH or working-directory lookup in this elevated session. (A
+# drive-letter or UNC prefix is tested rather than IsPathFullyQualified, which
+# Windows PowerShell 5.1 does not have.) The tests short-circuit in this order.
+if ($ScExe) {
+    $scBad = $ScExe -notmatch '^([A-Za-z]:[\\/]|\\\\[^\\/?.])' -or
+        $ScExe.IndexOf(':', 2) -ge 0 -or
+        [System.IO.Path]::GetFileName($ScExe) -ine 'sc.exe' -or
+        ((Test-Path -LiteralPath $ScExe) -and -not (Test-Path -LiteralPath $ScExe -PathType Leaf))
+    if ($scBad) { throw "-ScExe must be a fully qualified path to sc.exe: $ScExe" }
 }
 
 $ServiceName = 'ClaimwardHelper'
@@ -108,18 +120,49 @@ foreach ($f in $files) {
     if (-not (Test-Path -LiteralPath (Join-Path $Source $f))) { throw "$f is missing from $Source" }
 }
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-$stoppedByUs = $false
-try {
-if ($existing -and $existing.Status -ne 'Stopped') {
-    Write-Host "Stopping $ServiceName to replace it"
-    Stop-Service -Name $ServiceName -Force
-    $stoppedByUs = $true
+
+# The new set is copied into a staging directory next to the install directory
+# and swapped in as a whole, the previous set being kept aside until then: a
+# helper restarted after a failure always runs ONE consistent version.
+$Staging = "$InstallDir.new"
+$Backup = "$InstallDir.old"
+# What an interrupted earlier run may have left: a set put aside and never
+# put back is the installed one; anything else is discarded.
+if ((Test-Path -LiteralPath $Backup) -and -not (Test-Path -LiteralPath $InstallDir)) {
+    Move-Item -LiteralPath $Backup -Destination $InstallDir
 }
-if ($TestFailAfterStop) { throw 'test seam: forced failure after the stop' }
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+foreach ($d in $Staging, $Backup) {
+    if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
+}
+$stoppedByUs = $false
+$setAside = $false
+$swapped = $false
+try {
+New-Item -ItemType Directory -Path $Staging | Out-Null
+$copied = 0
 foreach ($f in $files + 'LICENSE', 'wintun-LICENSE.txt', 'README.md', 'uninstall.ps1') {
     $p = Join-Path $Source $f
-    if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $InstallDir -Force }
+    if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $Staging -Force }
+    $copied++
+    if ($TestFailMidCopy -and $copied -eq 1) { throw 'test seam: forced failure in the middle of the copy' }
+}
+if ($existing -and $existing.Status -ne 'Stopped') {
+    Write-Host "Stopping $ServiceName to replace it"
+    # Set before the stop: a stop that fails after the service has stopped
+    # must still be followed by a start.
+    $stoppedByUs = $true
+    Stop-Service -Name $ServiceName -Force
+    if ($TestFailAfterStop) { throw 'test seam: forced failure after the stop' }
+}
+if (Test-Path -LiteralPath $InstallDir) {
+    Move-Item -LiteralPath $InstallDir -Destination $Backup
+    $setAside = $true
+}
+if ($TestFailMidSwap) { throw 'test seam: forced failure in the middle of the swap' }
+Move-Item -LiteralPath $Staging -Destination $InstallDir
+$swapped = $true
+if (Test-Path -LiteralPath $Backup) {
+    try { Remove-Item -LiteralPath $Backup -Recurse -Force } catch { Write-Warning "could not remove $Backup`: $_" }
 }
 
 # 2. The group allowed to use the helper's socket.
@@ -173,10 +216,20 @@ if (-not $existing) {
 }
 Start-Service -Name $ServiceName
 } finally {
-    # Whatever failed after the stop above (the copy, the ACLs, the
-    # configuration, sc.exe that cannot be launched), the helper that was
-    # running is started again. A failure of that start is only a warning, so
-    # that the original error is the one rethrown.
+    # Whatever failed (the copy, the swap, the ACLs, the configuration, sc.exe
+    # that cannot be launched), first the previous set is put back if the swap
+    # did not complete, then the helper that was running is started again. A
+    # failure of either is only a warning, so that the original error is the
+    # one rethrown.
+    if ($setAside -and -not $swapped) {
+        try {
+            if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }
+            Move-Item -LiteralPath $Backup -Destination $InstallDir
+        } catch { Write-Warning "could not put the previous files back from $Backup`: $_" }
+    }
+    if (Test-Path -LiteralPath $Staging) {
+        try { Remove-Item -LiteralPath $Staging -Recurse -Force } catch { Write-Warning "could not remove $Staging`: $_" }
+    }
     if ($stoppedByUs) {
         try { Start-Service -Name $ServiceName } catch { Write-Warning "could not restart $ServiceName`: $_" }
     }

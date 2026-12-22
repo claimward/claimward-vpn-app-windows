@@ -181,7 +181,12 @@ a Go panic does) and a handler error (a stop with a non-zero exit code, such as
 a configuration that fails to load) restart it; a stop you request does not.
 Releases up to v0.8.5 registered the service without the flag that makes a
 handler error restart it, so `install.ps1` sets it (`sc.exe failureflag`) when
-it upgrades an existing service. It also registers an event-log source named
+it upgrades an existing service. Windows applies that flag only from the next
+system start ("The change takes effect the next time the system is started"),
+for a fresh install as well as for the upgrade: until then a handler error
+leaves the service stopped, while a crash restarts it immediately. The CI
+checks the stored flag with `sc qfailureflag`, not the restart behaviour
+itself. The installer also registers an event-log source named
 `ClaimwardHelper`, which `uninstall` removes. `uninstall` waits up to 20 s for
 the service to stop and fails, leaving the service in place, if it does not.
 The helper logs a panic's type and stack (never its value) to `helper.log`,

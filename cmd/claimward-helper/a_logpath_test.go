@@ -34,6 +34,27 @@ func TestLogPathTrustedJudgesAnExistingFileByItsOwner(t *testing.T) {
 	}
 }
 
+// An absent path is trusted, and a failed Lstat must be answered as such,
+// not by looking at a file that is not there: a crash there is a wrong
+// answer, so it is reported as one.
+func TestLogPathTrustedAnswersForAnAbsentPath(t *testing.T) {
+	saved := ownerCheck
+	defer func() { ownerCheck = saved }()
+	ownerCheck = func(string) (bool, error) { return true, nil }
+	var trusted bool
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("an absent path made the check crash: %v", r)
+			}
+		}()
+		trusted = logPathTrusted(filepath.Join(t.TempDir(), "absent.log"))
+	}()
+	if !trusted {
+		t.Error("an absent path was refused")
+	}
+}
+
 func TestLogPathTrustedRefusesADirectory(t *testing.T) {
 	saved := ownerCheck
 	defer func() { ownerCheck = saved }()

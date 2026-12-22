@@ -301,6 +301,13 @@ jobs:
           Assert-Running 'reinstall after an upgraded service'
           if (-not (Test-Path $src)) { throw 'the reinstall did not register the event-log source' }
           Test-CrashRecovery 'a fresh install of this build'
+          # A re-run of the installer over the running service stops it; when
+          # sc.exe cannot even be launched, the installer must fail visibly
+          # AND leave the helper running.
+          $failed = $false
+          try { & "$pkg\install.ps1" @inst -ScExe "$env:TEMP\no-such-dir\sc.exe" } catch { $failed = $true; Write-Host "expected failure: $_" }
+          if (-not $failed) { throw 'install.ps1 succeeded although sc.exe could not be launched' }
+          Assert-Running 'a re-install whose sc.exe cannot be launched'
           & "$env:ProgramFiles\Claimward\uninstall.ps1" -RemoveData
           if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'the service survived uninstall' }
 

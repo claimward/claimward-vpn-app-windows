@@ -41,7 +41,9 @@ param(
     [string]$Provider = '',
     [string]$GitHubClientId = '',
     [string]$OidcIssuer = '',
-    [string]$OidcClientId = ''
+    [string]$OidcClientId = '',
+    # Test seam: the sc.exe to run instead of the one in the system directory.
+    [string]$ScExe = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -135,7 +137,6 @@ Set-Sddl $HelperConfig 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)'
 
 # 4. The service.
 $helperExe = Join-Path $InstallDir 'claimward-helper.exe'
-$flagExit = 0
 if (-not $existing) {
     # An event-log source left by a service removed without the helper is
     # adopted by install when it holds exactly what install writes, and refused
@@ -147,13 +148,20 @@ if (-not $existing) {
     # v0.8.5 never set the flag that applies the restart actions to a stop with
     # a non-zero exit code (a handler error, such as a configuration that does
     # not load). Set it, so that an upgraded service restarts like a new one.
-    # sc.exe is taken from System32, not from PATH, in this elevated session.
-    & (Join-Path $env:SystemRoot 'System32\sc.exe') failureflag $ServiceName 1 | Out-Null
-    # A failure must not leave the helper stopped: start it first, then fail.
-    $flagExit = $LASTEXITCODE
+    # sc.exe is taken from the system directory, not from PATH, in this
+    # elevated session (-ScExe is a test seam).
+    $sc = if ($ScExe) { $ScExe } else { Join-Path ([Environment]::SystemDirectory) 'sc.exe' }
+    # Whatever happens to that call (a non-zero exit, or sc.exe that cannot be
+    # launched at all), the helper stopped above is started again, and then
+    # the script fails visibly.
+    try {
+        & $sc failureflag $ServiceName 1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe failureflag $ServiceName failed ($LASTEXITCODE); the service is started without the restart flag" }
+    } finally {
+        Start-Service -Name $ServiceName
+    }
 }
-Start-Service -Name $ServiceName
-if ($flagExit) { throw "sc.exe failureflag $ServiceName failed ($flagExit); the service was started without the restart flag" }
+if (-not $existing) { Start-Service -Name $ServiceName }
 Write-Host "$ServiceName is $((Get-Service -Name $ServiceName).Status)"
 
 # 5. The Start Menu shortcut.

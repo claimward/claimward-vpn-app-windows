@@ -137,12 +137,22 @@ func (d daemon) handler(config string) svc.Handler {
 			}
 			d.crash(r, stop)
 		}()
-		stop, err = d.start(config)
+		var failed <-chan error
+		stop, failed, err = d.start(config)
 		if err != nil {
 			return err
 		}
 		ready()
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case serveErr := <-failed:
+			// Serving ended on its own: stop, and end with an error so that
+			// the Service Control Manager sees a failure (and applies the
+			// recovery actions) instead of a service that only looks running.
+			stopping = true
+			stop()
+			return fmt.Errorf("the helper stopped serving: %w", serveErr)
+		}
 		stopping = true
 		stop()
 		return nil
@@ -217,6 +227,25 @@ func runService(run func(string, svc.Handler) error, d daemon, config string, in
 	return err
 }
 
+// logPathTrusted is true when p does not exist, or is a regular file (no link,
+// no reparse point) owned by SYSTEM or the Administrators. The service runs
+// with high privileges: it writes only to a file it can vouch for.
+func logPathTrusted(p string) bool {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	if !fi.Mode().IsRegular() {
+		return false
+	}
+	ok, err := ownerCheck(p)
+	return err == nil && ok
+}
+
+// ownerCheck is replaceable by tests: whose files a test creates depends on
+// the account that runs it.
+var ownerCheck = ownedByTrusted
+
 // openLog is helper.log beside the configuration, under the directory's
 // ACL (SYSTEM and Administrators), started afresh past 10 MB. From a
 // console it is stderr.
@@ -225,6 +254,9 @@ func openLog(config string, inService bool) (*slog.Logger, func()) {
 		return slog.New(slog.NewTextHandler(os.Stderr, nil)), func() {}
 	}
 	p := filepath.Join(filepath.Dir(config), "helper.log")
+	if !logPathTrusted(p) {
+		return slog.New(slog.NewTextHandler(os.Stderr, nil)), func() {}
+	}
 	if fi, err := os.Stat(p); err == nil && fi.Size() > maxLogSize {
 		_ = os.Rename(p, p+".1")
 	}

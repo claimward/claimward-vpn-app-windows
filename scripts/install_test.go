@@ -52,7 +52,16 @@ func TestInstallChecksTheOwnerOfTheDataDirectory(t *testing.T) {
 		}
 	}
 	first := strings.Index(s, "Assert-TrustedOwner $DataDir")
-	mk := strings.Index(s, "New-Item -ItemType Directory -Force -Path $DataDir")
+	if strings.Contains(s, "New-Item -ItemType Directory -Force -Path $DataDir") {
+		t.Error("the data directory is created without its ACL, then given it")
+	}
+	// The directory is created from a security descriptor that already holds
+	// the ACL.
+	mk := strings.Index(s, "$sec.SetSecurityDescriptorSddlForm($dataSddl)")
+	create := strings.Index(s, "$di.Create($sec)")
+	if mk < 0 || create < mk {
+		t.Errorf("the data directory is not created with its ACL: sddl %d, create %d", mk, create)
+	}
 	acl := strings.Index(s, "Set-Sddl $DataDir")
 	if first < 0 || mk < 0 || acl < 0 {
 		t.Fatalf("missing steps: check %d, create %d, acl %d", first, mk, acl)

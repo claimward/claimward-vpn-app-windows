@@ -251,12 +251,14 @@ jobs:
           # the process id must have CHANGED (the helper was stopped and started
           # again by the installer's finally), else it must be the same one.
           # The installed program set must also be byte for byte what it was.
-          function Get-SetHash {
+          function Get-SetHash([string]$dir = "$env:ProgramFiles\Claimward") {
             ('claimward-app.exe', 'claimward-helper.exe', 'wintun.dll' | ForEach-Object {
-              (Get-FileHash -LiteralPath "$env:ProgramFiles\Claimward\$_" -Algorithm SHA256).Hash
+              (Get-FileHash -LiteralPath "$dir\$_" -Algorithm SHA256).Hash
             }) -join ','
           }
-          function Assert-InstallFails([hashtable]$extra, [string]$pattern, [bool]$restarted, [string]$what) {
+          # $keep names a directory the case plants and the installer must
+          # leave alone: it is not counted as "left behind".
+          function Assert-InstallFails([hashtable]$extra, [string]$pattern, [bool]$restarted, [string]$what, [string[]]$keep = @()) {
             $before = Get-ServicePid
             $hashBefore = Get-SetHash
             $msg = $null
@@ -267,7 +269,7 @@ jobs:
             Assert-Running $what
             if ((Get-SetHash) -ne $hashBefore) { throw "$what`: the installed program set changed" }
             foreach ($left in "$env:ProgramFiles\Claimward.new", "$env:ProgramFiles\Claimward.old") {
-              if (Test-Path -LiteralPath $left) { throw "$what`: $left was left behind" }
+              if ($keep -notcontains $left -and (Test-Path -LiteralPath $left)) { throw "$what`: $left was left behind" }
             }
             $after = Get-ServicePid
             if ($restarted -and $after -eq $before) { throw "$what`: the helper was not stopped and started again (pid $before)" }
@@ -353,8 +355,97 @@ jobs:
           # A stop that fails after the service has stopped cannot be forced
           # from outside; TestFailAfterStop above throws right after
           # Stop-Service, where the restart flag used to be unset.
-          & "$env:ProgramFiles\Claimward\uninstall.ps1" -RemoveData
+
+          # An -ScExe that exists but is a directory named sc.exe is refused
+          # before anything is stopped.
+          $scdir = Join-Path $env:RUNNER_TEMP 'scdir\sc.exe'
+          New-Item -ItemType Directory -Force $scdir | Out-Null
+          Assert-InstallFails @{ ScExe = $scdir } 'fully qualified' $false 'an -ScExe that is a directory'
+
+          # A file of the installed set held open: the directory cannot be set
+          # aside, the installer fails cleanly (after having stopped the helper,
+          # which it starts again) and nothing is changed.
+          $held = [System.IO.File]::Open("$env:ProgramFiles\Claimward\claimward-app.exe", 'Open', 'Read', 'Read')
+          try {
+            Assert-InstallFails @{} 'denied|another process|in use|cannot access' $true 'a re-install while an installed file is open'
+          } finally { $held.Dispose() }
+
+          # Ownership and reparse-point checks before a removal: a link planted
+          # where the installer stages or sets aside files is refused before
+          # anything is stopped, and what the link points to is not touched.
+          $canaryDir = Join-Path $env:RUNNER_TEMP 'junction-target'
+          New-Item -ItemType Directory -Force $canaryDir | Out-Null
+          Set-Content -LiteralPath "$canaryDir\canary.txt" -Value 'keep'
+          function New-Junction([string]$link) {
+            cmd /c mklink /J "$link" "$canaryDir" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "could not create the junction $link" }
+          }
+          function Assert-CanaryIntact([string]$what) {
+            if ((Get-Content -LiteralPath "$canaryDir\canary.txt" -ErrorAction SilentlyContinue) -ne 'keep') { throw "$what`: the link target was touched" }
+            if (@(Get-ChildItem -LiteralPath $canaryDir -Force).Count -ne 1) { throw "$what`: the link target holds other files now" }
+          }
+          foreach ($leftover in "$env:ProgramFiles\Claimward.new", "$env:ProgramFiles\Claimward.old") {
+            New-Junction $leftover
+            Assert-InstallFails @{} 'reparse point' $false "an install with a link planted at $leftover" @($leftover)
+            Assert-CanaryIntact "an install with a link planted at $leftover"
+            cmd /c rmdir "$leftover"
+            if (Test-Path -LiteralPath $leftover) { throw "could not remove the junction $leftover" }
+          }
+
+          # An interrupted install: the previous set is set aside and the
+          # installation directory is missing. The next run puts it back first
+          # (here it then fails mid-copy: the previous set is what remains) and
+          # a complete run ends consistent.
+          $installed = "$env:ProgramFiles\Claimward"
+          $hashPrev = Get-SetHash
+          Stop-Service $name
+          Move-Item -LiteralPath $installed -Destination "$installed.old"
+          $msg = $null
+          try { & "$pkg\install.ps1" @inst -Source $oldpkg -TestFailMidCopy } catch { $msg = "$_" }
+          if (-not $msg -or $msg -notmatch 'middle of the copy') { throw "an install after an interrupted one: not the expected failure: $msg" }
+          if ((Get-SetHash) -ne $hashPrev) { throw 'an install after an interrupted one: the previous set was not put back' }
+          foreach ($left in "$installed.new", "$installed.old") {
+            if (Test-Path -LiteralPath $left) { throw "an install after an interrupted one: $left was left behind" }
+          }
+          & "$pkg\install.ps1" @inst
+          Assert-Running 'a complete install after an interrupted one'
+          if ((Get-SetHash) -ne (Get-SetHash $pkg)) { throw 'a complete install after an interrupted one: the installed set is not this build''s' }
+          if ((Get-SetHash) -ne $hashPrev) { throw 'a complete install after an interrupted one: not the same build as before' }
+
+          # The data directory carries only the intended ACL: protected, SYSTEM
+          # and Administrators, the group read-only.
+          $gsid = (Get-LocalGroup -Name 'Claimward Users').SID.Value
+          $dacl = Get-Acl C:\ProgramData\Claimward
+          if (-not $dacl.AreAccessRulesProtected) { throw 'the data directory inherits permissions' }
+          foreach ($ace in $dacl.Access) {
+            $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            if ($sid -notin 'S-1-5-18', 'S-1-5-32-544', $gsid) { throw "the data directory grants access to $sid" }
+            if ($sid -eq $gsid -and ($ace.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Write)) { throw 'the group may write in the data directory' }
+          }
+
+          # Uninstall with a link at one of the leftover names: it is reported
+          # and left, the target is not touched, the rest is removed.
+          New-Item -ItemType Directory -Force "$installed.old" | Out-Null
+          Set-Content -LiteralPath "$installed.old\stale.txt" -Value 'x'
+          New-Junction "$installed.new"
+          $umsg = $null
+          try { & "$installed\uninstall.ps1" -RemoveData } catch { $umsg = "$_" }
+          if (-not $umsg) { throw 'uninstall succeeded with a link planted at the staging directory' }
+          Write-Host "expected failure: $umsg"
+          Assert-CanaryIntact 'uninstall with a link planted'
           if (Get-Service $name -ErrorAction SilentlyContinue) { throw 'the service survived uninstall' }
+          if (Test-Path -LiteralPath $installed) { throw 'the program folder survived uninstall' }
+          if (Test-Path -LiteralPath "$installed.old") { throw 'Claimward.old survived uninstall' }
+          cmd /c rmdir "$installed.new"
+          # Leftovers of an interrupted install are removed by uninstall.
+          foreach ($left in "$installed.old", "$installed.new") {
+            New-Item -ItemType Directory -Force "$left\sub" | Out-Null
+            Set-Content -LiteralPath "$left\sub\stale.txt" -Value 'x'
+          }
+          & "$pkg\uninstall.ps1" -RemoveData
+          foreach ($left in "$installed.old", "$installed.new") {
+            if (Test-Path -LiteralPath $left) { throw "$left survived uninstall" }
+          }
 
           # 2. An event-log source left behind by a service that no longer
           # exists, holding exactly the values svc writes: install adopts it

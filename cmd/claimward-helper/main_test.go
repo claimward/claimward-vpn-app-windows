@@ -60,7 +60,7 @@ func TestDaemonServesAndStops(t *testing.T) {
 		listen: func(s, g string) (net.Listener, error) { gotGroup = g; return net.Listen("unix", s) },
 		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	stop, err := d.start("helper.json")
+	stop, _, err := d.start("helper.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,12 +87,12 @@ func TestDaemonRefusesToStartWithoutItsConfiguration(t *testing.T) {
 		},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	if _, err := d.start("x"); err == nil {
+	if _, _, err := d.start("x"); err == nil {
 		t.Fatal("started")
 	}
 	d.load = func(string) (*helper.Config, error) { return &helper.Config{Socket: "/nonexistent/dir/h.sock"}, nil }
 	d.listen = func(s, _ string) (net.Listener, error) { return net.Listen("unix", s) }
-	if _, err := d.start("x"); err == nil {
+	if _, _, err := d.start("x"); err == nil {
 		t.Fatal("started without a socket")
 	}
 }

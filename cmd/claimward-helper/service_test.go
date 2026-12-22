@@ -243,7 +243,7 @@ func TestServePanicIsACrash(t *testing.T) {
 	exited := make(chan int, 1)
 	d.exit = func(c int) { exited <- c }
 	d.listen = func(s, _ string) (net.Listener, error) { return &panicAcceptListener{Listener: mustListen(t, s)}, nil }
-	stop, err := d.start("x")
+	stop, _, err := d.start("x")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,6 +258,31 @@ func TestServePanicIsACrash(t *testing.T) {
 	_ = stop
 	if out := buf.String(); !strings.Contains(out, "panic_type=string") || strings.Contains(out, "boom in accept") {
 		t.Errorf("log %q", out)
+	}
+}
+
+type failAcceptListener struct{ net.Listener }
+
+func (l *failAcceptListener) Accept() (net.Conn, error) { return nil, errors.New("accept broke") }
+
+// A serve that fails on its own ends the handler with an error, without
+// waiting for a stop: the Service Control Manager must see a failure, not a
+// service that only looks running.
+func TestServeFailureEndsTheHandlerWithAnError(t *testing.T) {
+	dir := shortDir(t)
+	sock := filepath.Join(dir, "h.sock")
+	var buf bytes.Buffer
+	d := testDaemon(t, sock, slog.New(slog.NewTextHandler(&buf, nil)))
+	d.listen = func(s, _ string) (net.Listener, error) { return &failAcceptListener{Listener: mustListen(t, s)}, nil }
+	done := make(chan error, 1)
+	go func() { done <- d.handler("x")(context.Background(), func() {}) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "stopped serving") || !strings.Contains(err.Error(), "accept broke") {
+			t.Errorf("returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a failed Serve left the handler waiting")
 	}
 }
 
@@ -443,7 +468,58 @@ func TestRunConsoleReturnsTheHandlersError(t *testing.T) {
 	}
 }
 
+// A log path that is a link, or a file of an untrusted owner, is not written
+// to: the log goes to stderr and the target is left alone.
+func TestOpenLogRefusesAnUntrustedPath(t *testing.T) {
+	defer func() { slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil))) }()
+	dir := t.TempDir()
+	config := filepath.Join(dir, "helper.json")
+	target := filepath.Join(dir, "target.txt")
+	if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "helper.log")
+	if err := os.Symlink(target, p); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	def := slog.Default()
+	log, closeLog := openLog(config, true)
+	log.Info("must not land in the target")
+	closeLog()
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Errorf("the link target was written: %q", b)
+	}
+	if slog.Default() != def {
+		t.Error("the default logger was replaced by a refused log")
+	}
+	// A regular file of an untrusted owner is refused too.
+	os.Remove(p)
+	if err := os.WriteFile(p, []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved := ownerCheck
+	defer func() { ownerCheck = saved }()
+	ownerCheck = func(string) (bool, error) { return false, nil }
+	log, closeLog = openLog(config, true)
+	log.Info("must not land in the log")
+	closeLog()
+	if b, _ := os.ReadFile(p); string(b) != "old\n" {
+		t.Errorf("an untrusted log was written: %q", b)
+	}
+	ownerCheck = func(string) (bool, error) { return false, errors.New("unreadable") }
+	if logPathTrusted(p) {
+		t.Error("an unreadable owner was trusted")
+	}
+	ownerCheck = func(string) (bool, error) { return true, nil }
+	if !logPathTrusted(p) || !logPathTrusted(filepath.Join(dir, "absent.log")) {
+		t.Error("a trusted regular file or an absent path was refused")
+	}
+}
+
 func TestOpenLogRotatesPast10MB(t *testing.T) {
+	saved := ownerCheck
+	defer func() { ownerCheck = saved }()
+	ownerCheck = func(string) (bool, error) { return true, nil }
 	dir := t.TempDir()
 	config := filepath.Join(dir, "helper.json")
 	p := filepath.Join(dir, "helper.log")

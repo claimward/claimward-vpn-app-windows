@@ -96,8 +96,8 @@ foreach ($s in @($Server)) {
 # be one a local user pre-created (and so owns, and can re-ACL). Refuse it
 # unless SYSTEM or Administrators own it; the administrator removes it first.
 function Assert-TrustedOwner([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path)) { return }
-    $item = Get-Item -LiteralPath $Path -Force
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "$Path is a reparse point (link): remove it and run the installer again"
     }
@@ -106,6 +106,31 @@ function Assert-TrustedOwner([string]$Path) {
     if ($owner -ne 'S-1-5-18' -and $owner -ne 'S-1-5-32-544') {
         throw "$Path exists and is owned by $owner, not SYSTEM or Administrators: inspect and remove it, then run the installer again"
     }
+}
+
+# Removes a directory tree this installer made or moved. Ownership and
+# reparse-point checks come first (Assert-TrustedOwner: a link, or a directory
+# of another owner, is refused and nothing is removed), and the removal itself
+# never follows a link found inside: such a link is deleted, not entered.
+function Remove-Tree([string]$Path) {
+    foreach ($e in [System.IO.Directory]::GetFileSystemEntries($Path)) {
+        $a = [System.IO.File]::GetAttributes($e)
+        $isDir = [bool]($a -band [System.IO.FileAttributes]::Directory)
+        if ($a -band [System.IO.FileAttributes]::ReparsePoint) {
+            if ($isDir) { [System.IO.Directory]::Delete($e) } else { [System.IO.File]::Delete($e) }
+        } elseif ($isDir) {
+            Remove-Tree $e
+        } else {
+            [System.IO.File]::SetAttributes($e, [System.IO.FileAttributes]::Normal)
+            [System.IO.File]::Delete($e)
+        }
+    }
+    [System.IO.Directory]::Delete($Path)
+}
+function Remove-TrustedTree([string]$Path) {
+    if (-not (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) { return }
+    Assert-TrustedOwner $Path
+    Remove-Tree $Path
 }
 
 function Set-Sddl([string]$Path, [string]$Sddl) {
@@ -129,11 +154,10 @@ $Backup = "$InstallDir.old"
 # What an interrupted earlier run may have left: a set put aside and never
 # put back is the installed one; anything else is discarded.
 if ((Test-Path -LiteralPath $Backup) -and -not (Test-Path -LiteralPath $InstallDir)) {
+    Assert-TrustedOwner $Backup
     Move-Item -LiteralPath $Backup -Destination $InstallDir
 }
-foreach ($d in $Staging, $Backup) {
-    if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
-}
+foreach ($d in $Staging, $Backup) { Remove-TrustedTree $d }
 $stoppedByUs = $false
 $setAside = $false
 $swapped = $false
@@ -146,7 +170,10 @@ foreach ($f in $files + 'LICENSE', 'wintun-LICENSE.txt', 'README.md', 'uninstall
     $copied++
     if ($TestFailMidCopy -and $copied -eq 1) { throw 'test seam: forced failure in the middle of the copy' }
 }
-if ($existing -and $existing.Status -ne 'Stopped') {
+# The state is read again here: the copy took time, and the service may have
+# been stopped or removed meanwhile.
+$current = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if ($current -and $current.Status -ne 'Stopped') {
     Write-Host "Stopping $ServiceName to replace it"
     # Set before the stop: a stop that fails after the service has stopped
     # must still be followed by a start.
@@ -162,7 +189,7 @@ if ($TestFailMidSwap) { throw 'test seam: forced failure in the middle of the sw
 Move-Item -LiteralPath $Staging -Destination $InstallDir
 $swapped = $true
 if (Test-Path -LiteralPath $Backup) {
-    try { Remove-Item -LiteralPath $Backup -Recurse -Force } catch { Write-Warning "could not remove $Backup`: $_" }
+    try { Remove-TrustedTree $Backup } catch { Write-Warning "could not remove $Backup`: $_" }
 }
 
 # 2. The group allowed to use the helper's socket.
@@ -182,10 +209,17 @@ $groupSid = (Get-LocalGroup -Name $GroupName).SID.Value
 # 3. The helper's directory and configuration. The helper sets the same ACL
 # itself when it starts (owned by SYSTEM then); this makes helper.json safe
 # from the moment it is written.
+$dataSddl = "O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$groupSid)"
 Assert-TrustedOwner $DataDir
-New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+if (-not (Test-Path -LiteralPath $DataDir)) {
+    # Created with its ACL, not given it afterwards.
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetSecurityDescriptorSddlForm($dataSddl)
+    $di = New-Object System.IO.DirectoryInfo $DataDir
+    if ($PSVersionTable.PSEdition -eq 'Core') { [System.IO.FileSystemAclExtensions]::Create($di, $sec) } else { $di.Create($sec) }
+}
 Assert-TrustedOwner $DataDir
-Set-Sddl $DataDir "O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$groupSid)"
+Set-Sddl $DataDir $dataSddl
 if ($Server) {
     $json = ConvertTo-Json -InputObject @{ servers = @($Server) }
     [System.IO.File]::WriteAllText($HelperConfig, $json, $Utf8NoBom)
@@ -223,12 +257,12 @@ Start-Service -Name $ServiceName
     # one rethrown.
     if ($setAside -and -not $swapped) {
         try {
-            if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }
+            Remove-TrustedTree $InstallDir
             Move-Item -LiteralPath $Backup -Destination $InstallDir
         } catch { Write-Warning "could not put the previous files back from $Backup`: $_" }
     }
-    if (Test-Path -LiteralPath $Staging) {
-        try { Remove-Item -LiteralPath $Staging -Recurse -Force } catch { Write-Warning "could not remove $Staging`: $_" }
+    if (Get-Item -LiteralPath $Staging -Force -ErrorAction SilentlyContinue) {
+        try { Remove-TrustedTree $Staging } catch { Write-Warning "could not remove $Staging`: $_" }
     }
     if ($stoppedByUs) {
         try { Start-Service -Name $ServiceName } catch { Write-Warning "could not restart $ServiceName`: $_" }

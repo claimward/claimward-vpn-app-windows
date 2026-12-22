@@ -89,16 +89,19 @@ type daemon struct {
 }
 
 // start loads the configuration, listens and serves; stop takes the tunnel
-// down and closes the socket.
-func (d daemon) start(configPath string) (stop func(), err error) {
+// down and closes the socket. If serving ends with an error that nobody asked
+// for, the error is sent once on failed: a helper that no longer answers must
+// not stay "running".
+func (d daemon) start(configPath string) (stop func(), failed <-chan error, err error) {
 	cfg, err := d.load(configPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ln, err := d.listen(cfg.Socket, cfg.Group)
 	if err != nil {
-		return nil, fmt.Errorf("listen on %s: %w", cfg.Socket, err)
+		return nil, nil, fmt.Errorf("listen on %s: %w", cfg.Socket, err)
 	}
+	serveErr := make(chan error, 1)
 	srv := helper.New(*cfg, "windows", platform, d.log)
 	done := make(chan struct{})
 	go func() {
@@ -111,6 +114,7 @@ func (d daemon) start(configPath string) (stop func(), err error) {
 		}()
 		if err := srv.Serve(ln); err != nil {
 			d.log.Error("serve", "err", err)
+			serveErr <- err
 		}
 	}()
 	d.log.Info("claimward-helper listening", "socket", cfg.Socket, "group", cfg.Group, "servers", cfg.Servers, "version", version)
@@ -119,7 +123,7 @@ func (d daemon) start(configPath string) (stop func(), err error) {
 		ln.Close()
 		<-done
 		d.log.Info("claimward-helper stopped")
-	}, nil
+	}, serveErr, nil
 }
 
 func main() {
